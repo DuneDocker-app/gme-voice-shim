@@ -1,0 +1,4 @@
+proxy/out/
+__pycache__/
+*.pcm
+*.log
