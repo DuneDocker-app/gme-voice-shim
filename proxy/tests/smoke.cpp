@@ -222,6 +222,8 @@ public:
     long long firstSample = 0;            // +0x10
     char speakerId[32] = {0};             // +0x18
     unsigned long long goid = 0;          // +0x38
+    short matchValue = 0;                 // relay mode: count frames carrying this sample value
+    int matches = 0;
     int Recv(short*, int, int, int) override {
         mixCalls++;
         return 1;
@@ -230,6 +232,7 @@ public:
         speakerCalls++;
         strncpy_s(speakerId, (const char*)openId, _TRUNCATE);
         firstSample = ((const short*)pcm)[0];
+        if (matchValue && firstSample == matchValue) matches++;
         return 1;
     }
 };
@@ -344,6 +347,84 @@ static int RunMic(HMODULE m, const std::string& logDir) {
     }
     CHECK(log.find("not found") != std::string::npos);  // the bogus ID fell back to the default
     CHECK(log.find("[mic] capturing ") != std::string::npos);
+    return g_failures;
+}
+
+// relay= with no mic capture: the send frames (in the game, the Wwise mix with game audio) must
+// never go to the relay.
+static int RunRelayNoMix(HMODULE m, const std::string& logDir) {
+    JoinedSession js;
+    if (!JoinAndBind(m, js)) return g_failures;
+    js.sendStream(1);
+    CHECK(js.pump(10) == 10);
+    std::string log = ReadLogs(logDir);
+    CHECK(log.find("[relay] not sending: the mic capture isn't running") != std::string::npos);
+    return g_failures;
+}
+
+// One end of the relay end-to-end test (tests/relay_e2e.ps1 runs two of these against a local
+// relay). Joins as `me` with `token`, talks with a constant "mic" value `myMic`, binds the
+// speaker the relay announces as `peer` (as the game would), and must hear `peerMic` from it.
+static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const char* peer, const char* tok,
+                    int myMic, int peerMic) {
+    auto setUser = Get<int (*)(const char*)>(m, "GMESDK_SetUserID");
+    auto setRoom = Get<int (*)(const char*)>(m, "GMESDK_SetRoomID");
+    auto setAuth = Get<int (*)(const char*, int)>(m, "GMESDK_SetAuthKey");
+    auto poll = Get<int (*)(int*, int*, int*, char*, int)>(m, "GMESDK_GetMessage");
+    auto reg = Get<int (*)(IFakeDelegate*)>(m, "GMESDK_RegisterAudioDelegate");
+    auto pump = Get<int (*)(int)>(m, "GMESDK_Resume");
+    auto bind = Get<int (*)(unsigned long long, const char*)>(m, "GMESDK_ReceivePlugin_SetReceiveOpenIDWithGameObjectID");
+    auto ptt = Get<int (*)(int)>(m, "GMESDK_RefEnableSendStream");
+    auto recvLevel = Get<int (*)(const char*)>(m, "GMESDK_GetAudioRecvStreamLevel");
+    if (!setUser || !setRoom || !setAuth || !poll || !reg || !pump || !bind || !ptt || !recvLevel) return g_failures;
+
+    // The Director's buffer is the hex token followed by NULs.
+    char buf[1024] = {0};
+    strncpy_s(buf, tok, _TRUNCATE);
+    setAuth(buf, 1024);
+    setUser(me);
+    setRoom("bgtest_0_Survival_1");
+    ptt(1);  // push-to-talk held
+
+    SendObj send;
+    send.noise = myMic;
+    SpeakerRecvObj other;
+    other.goid = 4242;
+    other.matchValue = (short)peerMic;
+    CHECK(reg(&send) == 1);
+    CHECK(reg(&other) == 1);
+
+    int stamp, cat, pair[2];
+    char msg[1024];
+    bool bound = false, leftSeen = false;
+    int maxLevel = 0;
+    ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < 12000) {
+        stamp = cat = pair[0] = pair[1] = 0;
+        msg[0] = 0;
+        poll(&stamp, &cat, pair, msg, 1024);
+        if (cat == 102 && !strcmp(msg, peer) && !bound) {
+            bind(4242, peer);
+            bound = true;
+        }
+        if (cat == 103 && !strcmp(msg, peer)) leftSeen = true;
+        pump(1);
+        int lv = recvLevel(peer);
+        if (lv > maxLevel) maxLevel = lv;
+        Sleep(20);
+    }
+    printf("%s: bound=%d matched frames=%d of %d, max level=%d\n", me, bound, other.matches, other.speakerCalls,
+           maxLevel);
+    CHECK(bound);
+    CHECK(other.matches >= 25);
+    CHECK(maxLevel > 0);
+    CHECK(!leftSeen);
+    CHECK(strcmp(other.speakerId, peer) == 0);
+    std::string log = ReadLogs(logDir);
+    CHECK(log.find("[relay] self-test ok") != std::string::npos);
+    CHECK(log.find(std::string("[relay] joined as voice ID ") + me) != std::string::npos);
+    CHECK(log.find("[relay] 1 speaker(s) in range") != std::string::npos);
+    CHECK(log.find(tok) == std::string::npos);  // the token never reaches the log
     return g_failures;
 }
 
@@ -571,8 +652,9 @@ static int RunReal(const std::string& logDir) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        printf("usage: smoke.exe fake|real|tone|loopback|speaker|speakers|agc|replay|mic <dir>\n");
+    if (argc != 3 && !(argc == 9 && !strcmp(argv[1], "relay"))) {
+        printf("usage: smoke.exe fake|real|tone|loopback|speaker|speakers|agc|replay|mic|relaynomix <dir>\n"
+               "       smoke.exe relay <dir> <host:port> <me> <peer> <token> <myMic> <peerMic>\n");
         return 2;
     }
     std::string mode = argv[1], dir = argv[2], logDir = dir + "\\logs";
@@ -606,6 +688,21 @@ int main(int argc, char** argv) {
         WritePrivateProfileStringA("overrides", "fake_speakers", "10006", ini.c_str());
         WritePrivateProfileStringA("overrides", "speaker_interval_ms", "100", ini.c_str());
     }
+    if (mode == "relay") {
+        WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "relay", argv[3], ini.c_str());
+        WritePrivateProfileStringA("overrides", "recv_gate", "0", ini.c_str());  // constant test tone
+        WritePrivateProfileStringA("overrides", "mic_capture", "0", ini.c_str());
+        WritePrivateProfileStringA("overrides", "relay_test_mix", "1", ini.c_str());  // the fake "mic"
+    }
+    if (mode == "relaynomix") {
+        // Without relay_test_mix and with no mic capture, nothing may be sent: in the game the
+        // send frames are the Wwise mix. Nothing listens on port 9; the guard runs before any send.
+        WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "relay", "127.0.0.1:9", ini.c_str());
+        WritePrivateProfileStringA("overrides", "recv_gate", "0", ini.c_str());
+        WritePrivateProfileStringA("overrides", "mic_capture", "0", ini.c_str());
+    }
     HMODULE m = LoadLibraryA((dir + "\\gmesdk.dll").c_str());
     if (!m) {
         printf("FAIL: could not load proxy (%lu)\n", GetLastError());
@@ -624,6 +721,10 @@ int main(int argc, char** argv) {
         rc = RunReplay(m, logDir);
     } else if (mode == "mic") {
         rc = RunMic(m, logDir);
+    } else if (mode == "relay") {
+        rc = RunRelay(m, logDir, argv[4], argv[5], argv[6], atoi(argv[7]), atoi(argv[8]));
+    } else if (mode == "relaynomix") {
+        rc = RunRelayNoMix(m, logDir);
     } else {
         // Run the proxy's lazy init (load + resolve) without forwarding any call.
         auto init = Get<void (*)()>(m, "GmeProxy_SelfTest");
