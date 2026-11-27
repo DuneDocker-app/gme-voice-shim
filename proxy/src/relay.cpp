@@ -1,0 +1,697 @@
+// Voice relay client. Wire format: dune-voice-relay protocol.go (version 1).
+// X25519 (BCrypt, curve25519) -> HKDF-SHA256 -> AES-128-GCM per direction; the GME token
+// only ever travels inside the sealed channel.
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <bcrypt.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "gmecall.h"
+#include "relay.h"
+
+#ifndef BCRYPT_ECC_CURVE_25519
+#define BCRYPT_ECC_CURVE_25519 L"curve25519"
+#endif
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(s) (((NTSTATUS)(s)) >= 0)
+#endif
+
+namespace {
+
+const char kMagic[4] = {'D', 'V', 'R', '1'};
+const int kHelloLen = 96, kChallengeLen = 61, kHeaderLen = 21, kTagLen = 16;
+const unsigned char tHello = 0x10, tChallenge = 0x11, tSealed = 0x20;
+const unsigned char mAuth = 0x30, mState = 0x31, mAudio = 0x32, mBye = 0x33;
+const unsigned char mWelcome = 0x50, mReject = 0x51, mPeers = 0x52, mAudioFwd = 0x53;
+const int kPcmSamples = 320;  // 20 ms at 16 kHz
+const int kJitterFrames = 12, kJitterStart = 3;
+
+// ---- small helpers -------------------------------------------------------------------------
+
+void PutU16(unsigned char* p, unsigned v) { p[0] = (unsigned char)(v >> 8); p[1] = (unsigned char)v; }
+void PutU32(unsigned char* p, uint32_t v) {
+    for (int i = 0; i < 4; i++) p[i] = (unsigned char)(v >> (24 - 8 * i));
+}
+void PutU64(unsigned char* p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (56 - 8 * i));
+}
+uint64_t GetU64(const unsigned char* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = v << 8 | p[i];
+    return v;
+}
+void Reverse(unsigned char* p, int n) {
+    for (int i = 0; i < n / 2; i++) {
+        unsigned char t = p[i];
+        p[i] = p[n - 1 - i];
+        p[n - 1 - i] = t;
+    }
+}
+
+// ---- crypto ----------------------------------------------------------------------------------
+
+BCRYPT_ALG_HANDLE g_ecdh, g_aes, g_hmac;
+bool g_revKeys, g_revSecret;  // byte order BCrypt uses for curve25519, found by Relay_SelfTest
+
+bool OpenAlgs() {
+    if (g_ecdh) return true;
+    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&g_ecdh, BCRYPT_ECDH_ALGORITHM, NULL, 0))) return false;
+    if (!NT_SUCCESS(BCryptSetProperty(g_ecdh, BCRYPT_ECC_CURVE_NAME, (PUCHAR)BCRYPT_ECC_CURVE_25519,
+                                      (ULONG)((wcslen(BCRYPT_ECC_CURVE_25519) + 1) * sizeof(wchar_t)), 0)))
+        return false;
+    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&g_aes, BCRYPT_AES_ALGORITHM, NULL, 0))) return false;
+    if (!NT_SUCCESS(BCryptSetProperty(g_aes, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM,
+                                      sizeof(BCRYPT_CHAIN_MODE_GCM), 0)))
+        return false;
+    return NT_SUCCESS(BCryptOpenAlgorithmProvider(&g_hmac, BCRYPT_SHA256_ALGORITHM, NULL,
+                                                  BCRYPT_ALG_HANDLE_HMAC_FLAG));
+}
+
+bool HmacSha256(const unsigned char* key, ULONG klen, const unsigned char* a, ULONG alen,
+                const unsigned char* b, ULONG blen, unsigned char out[32]) {
+    BCRYPT_HASH_HANDLE h;
+    if (!NT_SUCCESS(BCryptCreateHash(g_hmac, &h, NULL, 0, (PUCHAR)key, klen, 0))) return false;
+    bool ok = NT_SUCCESS(BCryptHashData(h, (PUCHAR)a, alen, 0)) &&
+              (!blen || NT_SUCCESS(BCryptHashData(h, (PUCHAR)b, blen, 0))) &&
+              NT_SUCCESS(BCryptFinishHash(h, out, 32, 0));
+    BCryptDestroyHash(h);
+    return ok;
+}
+
+// HKDF-SHA256 (RFC 5869) with a 16-byte output, as Go's hkdf.Key(sha256.New, ..., 16).
+bool Hkdf16(const unsigned char* secret, ULONG slen, const unsigned char* salt, ULONG saltLen,
+            const char* info, unsigned char out[16]) {
+    unsigned char prk[32], t[32];
+    if (!HmacSha256(salt, saltLen, secret, slen, NULL, 0, prk)) return false;
+    unsigned char msg[64];
+    size_t n = strlen(info);
+    memcpy(msg, info, n);
+    msg[n] = 1;
+    if (!HmacSha256(prk, 32, msg, (ULONG)n + 1, NULL, 0, t)) return false;
+    memcpy(out, t, 16);
+    SecureZeroMemory(prk, sizeof prk);
+    return true;
+}
+
+// X25519 public value (RFC 7748 encoding) of a fresh key pair.
+bool GenKey(BCRYPT_KEY_HANDLE* key, unsigned char pub[32]) {
+    if (!NT_SUCCESS(BCryptGenerateKeyPair(g_ecdh, key, 255, 0)) || !NT_SUCCESS(BCryptFinalizeKeyPair(*key, 0)))
+        return false;
+    unsigned char blob[sizeof(BCRYPT_ECCKEY_BLOB) + 64];
+    ULONG cb = 0;
+    if (!NT_SUCCESS(BCryptExportKey(*key, NULL, BCRYPT_ECCPUBLIC_BLOB, blob, sizeof blob, &cb, 0))) return false;
+    memcpy(pub, blob + sizeof(BCRYPT_ECCKEY_BLOB), 32);
+    if (g_revKeys) Reverse(pub, 32);
+    return true;
+}
+
+bool ImportKey(const unsigned char pub[32], const unsigned char* priv, BCRYPT_KEY_HANDLE* key) {
+    unsigned char blob[sizeof(BCRYPT_ECCKEY_BLOB) + 96] = {0};
+    BCRYPT_ECCKEY_BLOB* h = (BCRYPT_ECCKEY_BLOB*)blob;
+    h->dwMagic = priv ? BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC : BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC;
+    h->cbKey = 32;
+    unsigned char* x = blob + sizeof *h;
+    memcpy(x, pub, 32);
+    if (g_revKeys) Reverse(x, 32);
+    if (priv) {
+        // BCrypt rejects an unclamped scalar (STATUS_INVALID_PARAMETER); X25519 clamps anyway.
+        unsigned char* d = x + 64;
+        memcpy(d, priv, 32);
+        d[0] &= 248;
+        d[31] &= 127;
+        d[31] |= 64;
+        if (g_revKeys) Reverse(d, 32);
+    }
+    ULONG len = (ULONG)(sizeof *h + (priv ? 96 : 64));
+    return NT_SUCCESS(BCryptImportKeyPair(g_ecdh, NULL, priv ? BCRYPT_ECCPRIVATE_BLOB : BCRYPT_ECCPUBLIC_BLOB,
+                                          key, blob, len, 0));
+}
+
+bool Shared(BCRYPT_KEY_HANDLE mine, BCRYPT_KEY_HANDLE peer, unsigned char out[32]) {
+    BCRYPT_SECRET_HANDLE s;
+    if (!NT_SUCCESS(BCryptSecretAgreement(mine, peer, &s, 0))) return false;
+    ULONG cb = 0;
+    bool ok = NT_SUCCESS(BCryptDeriveKey(s, BCRYPT_KDF_RAW_SECRET, NULL, out, 32, &cb, 0)) && cb == 32;
+    BCryptDestroySecret(s);
+    if (ok && g_revSecret) Reverse(out, 32);
+    return ok;
+}
+
+struct Gcm {
+    BCRYPT_KEY_HANDLE key = NULL;
+    bool Init(const unsigned char k[16]) {
+        if (key) BCryptDestroyKey(key);
+        key = NULL;
+        return NT_SUCCESS(BCryptGenerateSymmetricKey(g_aes, &key, NULL, 0, (PUCHAR)k, 16, 0));
+    }
+    // out = ciphertext || tag (Go's AEAD layout).
+    bool Seal(uint64_t seq, const unsigned char* aad, const unsigned char* in, ULONG n, unsigned char* out) {
+        unsigned char nonce[12] = {0};
+        PutU64(nonce + 4, seq);
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce = nonce;
+        info.cbNonce = 12;
+        info.pbAuthData = (PUCHAR)aad;
+        info.cbAuthData = kHeaderLen;
+        info.pbTag = out + n;
+        info.cbTag = kTagLen;
+        ULONG cb = 0;
+        return NT_SUCCESS(BCryptEncrypt(key, (PUCHAR)in, n, &info, NULL, 0, out, n, &cb, 0));
+    }
+    bool Open(uint64_t seq, const unsigned char* aad, const unsigned char* in, ULONG n, unsigned char* out) {
+        if (n < (ULONG)kTagLen) return false;
+        unsigned char nonce[12] = {0};
+        PutU64(nonce + 4, seq);
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce = nonce;
+        info.cbNonce = 12;
+        info.pbAuthData = (PUCHAR)aad;
+        info.cbAuthData = kHeaderLen;
+        info.pbTag = (PUCHAR)in + n - kTagLen;
+        info.cbTag = kTagLen;
+        ULONG cb = 0;
+        return NT_SUCCESS(BCryptDecrypt(key, (PUCHAR)in, n - kTagLen, &info, NULL, 0, out, n - kTagLen, &cb, 0));
+    }
+};
+
+bool Hex(const char* s, unsigned char* out, int n) {
+    for (int i = 0; i < n; i++) {
+        unsigned v;
+        if (sscanf_s(s + 2 * i, "%2x", &v) != 1) return false;
+        out[i] = (unsigned char)v;
+    }
+    return true;
+}
+
+// ---- state shared with the game threads ----------------------------------------------------
+
+SRWLOCK g_lock = SRWLOCK_INIT;  // everything below
+bool g_started;
+char g_hostPort[128];
+char g_user[kRelayIdLen], g_room[160], g_token[600];
+uint32_t g_identityGen;  // bumped when user/room/token change: triggers a new AUTH
+int g_pos[3], g_range = 10000, g_teamMode, g_teamId;
+uint32_t g_stateGen;
+char g_peers[kRelayMaxPeers][kRelayIdLen];
+int g_peerCount;
+uint32_t g_peersVersion;
+
+struct Speaker {
+    char id[kRelayIdLen];
+    short frames[kJitterFrames][kPcmSamples];
+    int head, count;
+    bool playing;
+    LONG level;
+    ULONGLONG lastPushMs;
+};
+Speaker g_spk[kRelayMaxPeers];
+
+// Session (the send path runs on the game's audio thread, so it is shared too).
+SOCKET g_sock = INVALID_SOCKET;
+bool g_sealed, g_authed;
+uint64_t g_session, g_sendSeq;
+Gcm g_c2s, g_s2c;
+uint32_t g_frameSeq;
+LONG g_framesSent, g_framesRecv;
+
+Speaker* FindSpeaker(const char* id, bool create) {
+    Speaker* freeSlot = NULL;
+    Speaker* oldest = &g_spk[0];
+    for (auto& s : g_spk) {
+        if (!strcmp(s.id, id) && s.id[0]) return &s;
+        if (!s.id[0] && !freeSlot) freeSlot = &s;
+        if (s.lastPushMs < oldest->lastPushMs) oldest = &s;
+    }
+    if (!create) return NULL;
+    Speaker* s = freeSlot ? freeSlot : oldest;
+    memset(s, 0, sizeof *s);
+    strncpy_s(s->id, id, _TRUNCATE);
+    return s;
+}
+
+// Seal and send one inner message. Caller holds g_lock (exclusive).
+void SendSealedLocked(const unsigned char* inner, ULONG n) {
+    if (!g_sealed || g_sock == INVALID_SOCKET || n > 1300) return;
+    unsigned char pkt[1400];
+    memcpy(pkt, kMagic, 4);
+    pkt[4] = tSealed;
+    PutU64(pkt + 5, g_session);
+    PutU64(pkt + 13, ++g_sendSeq);
+    if (g_c2s.Seal(g_sendSeq, pkt, inner, n, pkt + kHeaderLen))
+        send(g_sock, (const char*)pkt, (int)(kHeaderLen + n + kTagLen), 0);
+}
+
+// ---- network thread ---------------------------------------------------------------------------
+
+struct ReplayWindow {
+    uint64_t max = 0, bits = 0;
+    bool any = false;
+    bool Accept(uint64_t seq) {
+        if (!any) { any = true; max = seq; bits = 1; return true; }
+        if (seq > max) {
+            uint64_t shift = seq - max;
+            bits = shift >= 64 ? 1 : (bits << shift | 1);
+            max = seq;
+            return true;
+        }
+        uint64_t d = max - seq;
+        if (d >= 64 || (bits & (1ull << d))) return false;
+        bits |= 1ull << d;
+        return true;
+    }
+};
+
+void HandleInner(const unsigned char* m, int n) {
+    if (n < 1) return;
+    switch (m[0]) {
+    case mWelcome:
+        AcquireSRWLockExclusive(&g_lock);
+        g_authed = true;
+        g_stateGen++;  // send our position right away
+        ReleaseSRWLockExclusive(&g_lock);
+        GmeProxy_Logf("# [relay] joined as voice ID %s\r\n", g_user);
+        break;
+    case mReject:
+        GmeProxy_Logf("# [relay] rejected (reason %d)\r\n", n > 1 ? m[1] : -1);
+        AcquireSRWLockExclusive(&g_lock);
+        g_sealed = g_authed = false;
+        ReleaseSRWLockExclusive(&g_lock);
+        break;
+    case mPeers: {
+        if (n < 3) return;
+        int count = m[1] << 8 | m[2], off = 3;
+        char ids[kRelayMaxPeers][kRelayIdLen] = {};
+        int got = 0;
+        for (int i = 0; i < count && off < n; i++) {
+            int len = m[off++];
+            if (off + len > n) return;
+            if (got < kRelayMaxPeers && len < kRelayIdLen) {
+                memcpy(ids[got], m + off, len);
+                got++;
+            }
+            off += len;
+        }
+        AcquireSRWLockExclusive(&g_lock);
+        bool changed = got != g_peerCount || memcmp(ids, g_peers, sizeof ids) != 0;
+        if (changed) {
+            memcpy(g_peers, ids, sizeof ids);
+            g_peerCount = got;
+            g_peersVersion++;
+        }
+        ReleaseSRWLockExclusive(&g_lock);
+        if (changed) GmeProxy_Logf("# [relay] %d speaker(s) in range\r\n", got);
+        break;
+    }
+    case mAudioFwd: {
+        if (n < 2) return;
+        int len = m[1];
+        if (len >= kRelayIdLen || 2 + len + 5 > n) return;
+        char id[kRelayIdLen] = {};
+        memcpy(id, m + 2, len);
+        const unsigned char* p = m + 2 + len + 4;  // skip frameSeq
+        int codec = *p++;
+        int payload = (int)(m + n - p);
+        if (codec != 0 || payload != kPcmSamples * 2) return;
+        AcquireSRWLockExclusive(&g_lock);
+        Speaker* s = FindSpeaker(id, true);
+        if (s->count == kJitterFrames) {  // full: drop the oldest
+            s->head = (s->head + 1) % kJitterFrames;
+            s->count--;
+        }
+        memcpy(s->frames[(s->head + s->count) % kJitterFrames], p, kPcmSamples * 2);
+        s->count++;
+        s->lastPushMs = GetTickCount64();
+        ReleaseSRWLockExclusive(&g_lock);
+        InterlockedIncrement(&g_framesRecv);
+        break;
+    }
+    }
+}
+
+DWORD WINAPI NetThread(void*) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+    char host[128], port[16] = "19790";
+    strncpy_s(host, g_hostPort, _TRUNCATE);
+    if (char* colon = strrchr(host, ':')) {
+        strncpy_s(port, colon + 1, _TRUNCATE);
+        *colon = 0;
+    }
+    BCRYPT_KEY_HANDLE myKey = NULL;
+    unsigned char myPub[32];
+    ReplayWindow recvWin;
+    ULONGLONG helloAt = 0, lastRecv = 0, lastState = 0, lastStats = GetTickCount64(), retryAfter = 0;
+    uint32_t authedGen = 0, sentStateGen = 0;
+    bool helloSent = false;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (g_sock == INVALID_SOCKET && now >= retryAfter) {
+            addrinfo hints = {}, *ai = NULL;
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            if (getaddrinfo(host, port, &hints, &ai) == 0 && ai) {
+                SOCKET s = socket(ai->ai_family, SOCK_DGRAM, IPPROTO_UDP);
+                if (s != INVALID_SOCKET && connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+                    DWORD tmo = 100;
+                    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof tmo);
+                    AcquireSRWLockExclusive(&g_lock);
+                    g_sock = s;
+                    ReleaseSRWLockExclusive(&g_lock);
+                } else if (s != INVALID_SOCKET) {
+                    closesocket(s);
+                }
+                freeaddrinfo(ai);
+            }
+            if (g_sock == INVALID_SOCKET) {
+                retryAfter = now + 5000;
+                Sleep(100);
+                continue;
+            }
+            GmeProxy_Logf("# [relay] socket ready for %s:%s\r\n", host, port);
+        }
+        AcquireSRWLockShared(&g_lock);
+        bool haveIdentity = g_user[0] && g_room[0] && g_token[0];
+        bool sealed = g_sealed, authed = g_authed;
+        uint32_t idGen = g_identityGen, stGen = g_stateGen;
+        ReleaseSRWLockShared(&g_lock);
+
+        // Handshake: HELLO until a CHALLENGE arrives (resend every 3 s).
+        if (haveIdentity && !sealed && (!helloSent || now - helloAt > 3000) && now >= retryAfter) {
+            if (myKey) BCryptDestroyKey(myKey);
+            myKey = NULL;
+            if (GenKey(&myKey, myPub)) {
+                unsigned char hello[kHelloLen] = {0};
+                memcpy(hello, kMagic, 4);
+                hello[4] = tHello;
+                hello[5] = 1;
+                memcpy(hello + 6, myPub, 32);
+                send(g_sock, (const char*)hello, kHelloLen, 0);
+                helloSent = true;
+                helloAt = now;
+                recvWin = ReplayWindow();
+                authedGen = 0;
+            }
+        }
+        if (sealed && authedGen != idGen) {
+            unsigned char m[1000];
+            int off = 0;
+            AcquireSRWLockExclusive(&g_lock);
+            const char* parts[3] = {g_user, g_room, g_token};
+            m[off++] = mAuth;
+            for (const char* s : parts) {
+                size_t len = strlen(s);
+                PutU16(m + off, (unsigned)len);
+                memcpy(m + off + 2, s, len);
+                off += 2 + (int)len;
+            }
+            SendSealedLocked(m, (ULONG)off);
+            SecureZeroMemory(m, sizeof m);
+            ReleaseSRWLockExclusive(&g_lock);
+            authedGen = idGen;
+        }
+        if (authed && ((sentStateGen != stGen && now - lastState >= 200) || now - lastState >= 2000)) {
+            unsigned char m[25];
+            m[0] = mState;
+            AcquireSRWLockExclusive(&g_lock);
+            int v[6] = {g_pos[0], g_pos[1], g_pos[2], g_range, g_teamMode, g_teamId};
+            for (int i = 0; i < 6; i++) PutU32(m + 1 + 4 * i, (uint32_t)v[i]);
+            SendSealedLocked(m, sizeof m);
+            ReleaseSRWLockExclusive(&g_lock);
+            sentStateGen = stGen;
+            lastState = now;
+        }
+
+        unsigned char buf[2048];
+        int n = recv(g_sock, (char*)buf, sizeof buf, 0);
+        if (n > 0 && memcmp(buf, kMagic, 4) == 0) {
+            if (buf[4] == tChallenge && n == kChallengeLen && helloSent && !sealed) {
+                BCRYPT_KEY_HANDLE peer = NULL;
+                unsigned char shared[32], kc[16], ks[16];
+                if (ImportKey(buf + 13, NULL, &peer) && Shared(myKey, peer, shared) &&
+                    Hkdf16(shared, 32, buf + 45, 16, "dvr1 c2s", kc) && Hkdf16(shared, 32, buf + 45, 16, "dvr1 s2c", ks)) {
+                    AcquireSRWLockExclusive(&g_lock);
+                    g_session = GetU64(buf + 5);
+                    g_sendSeq = 0;
+                    g_sealed = g_c2s.Init(kc) && g_s2c.Init(ks);
+                    g_authed = false;
+                    ReleaseSRWLockExclusive(&g_lock);
+                    lastRecv = now;
+                    helloSent = false;
+                }
+                if (peer) BCryptDestroyKey(peer);
+                SecureZeroMemory(shared, sizeof shared);
+                SecureZeroMemory(kc, sizeof kc);
+                SecureZeroMemory(ks, sizeof ks);
+            } else if (buf[4] == tSealed && n >= kHeaderLen + kTagLen && sealed) {
+                uint64_t seq = GetU64(buf + 13);
+                unsigned char inner[2048];
+                AcquireSRWLockShared(&g_lock);
+                bool mine = GetU64(buf + 5) == g_session;
+                bool ok = mine && g_s2c.Open(seq, buf, buf + kHeaderLen, (ULONG)(n - kHeaderLen), inner);
+                ReleaseSRWLockShared(&g_lock);
+                if (ok && recvWin.Accept(seq)) {
+                    lastRecv = now;
+                    HandleInner(inner, n - kHeaderLen - kTagLen);
+                    AcquireSRWLockShared(&g_lock);
+                    bool stillSealed = g_sealed;
+                    ReleaseSRWLockShared(&g_lock);
+                    if (!stillSealed) retryAfter = now + 10000;  // rejected: back off
+                }
+            }
+        }
+        // Nothing from the relay for 10 s: start over (relay restarted, or we timed out there).
+        if (sealed && now - lastRecv > 10000) {
+            GmeProxy_Logf("# [relay] no reply for 10 s, reconnecting\r\n");
+            AcquireSRWLockExclusive(&g_lock);
+            g_sealed = g_authed = false;
+            g_peerCount = 0;
+            g_peersVersion++;
+            ReleaseSRWLockExclusive(&g_lock);
+        }
+        if (now - lastStats >= 60000) {
+            lastStats = now;
+            GmeProxy_Logf("# [relay] last minute: sent %ld frames, received %ld frames\r\n",
+                          InterlockedExchange(&g_framesSent, 0), InterlockedExchange(&g_framesRecv, 0));
+        }
+    }
+}
+
+int Rms16(const short* s, int n) {
+    double acc = 0;
+    for (int i = 0; i < n; i++) acc += (double)s[i] * s[i];
+    return n ? (int)sqrt(acc / n) : 0;
+}
+
+int LevelOfRms(int rms) {
+    if (rms <= 0) return 0;
+    int level = (int)((20.0 * log10(rms / 32767.0) + 60.0) * 100.0 / 60.0);
+    return level < 0 ? 0 : level > 100 ? 100 : level;
+}
+
+}  // namespace
+
+// ---- public API ------------------------------------------------------------------------------
+
+bool Relay_SelfTest() {
+    // RFC 7748 section 6.1.
+    static const char* aPriv = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+    static const char* aPub = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+    static const char* bPub = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+    static const char* want = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+    if (!OpenAlgs()) {
+        GmeProxy_Logf("# [relay] self-test: BCrypt curve25519/AES-GCM/HMAC unavailable\r\n");
+        return false;
+    }
+    unsigned char ap[32], apub[32], bp[32], w[32], got[32];
+    Hex(aPriv, ap, 32);
+    Hex(aPub, apub, 32);
+    Hex(bPub, bp, 32);
+    Hex(want, w, 32);
+    for (int combo = 0; combo < 4; combo++) {
+        g_revKeys = (combo & 1) != 0;
+        g_revSecret = (combo & 2) != 0;
+        BCRYPT_KEY_HANDLE mine = NULL, peer = NULL;
+        bool ok = ImportKey(apub, ap, &mine) && ImportKey(bp, NULL, &peer) && Shared(mine, peer, got) &&
+                  memcmp(got, w, 32) == 0;
+        if (mine) BCryptDestroyKey(mine);
+        if (peer) BCryptDestroyKey(peer);
+        if (ok) {
+            GmeProxy_Logf("# [relay] self-test ok (key bytes %s, secret %s)\r\n", g_revKeys ? "reversed" : "as is",
+                          g_revSecret ? "reversed" : "as is");
+            return true;
+        }
+    }
+    GmeProxy_Logf("# [relay] self-test FAILED: X25519 result doesn't match RFC 7748\r\n");
+    return false;
+}
+
+void Relay_Start(const char* hostPort) {
+    AcquireSRWLockExclusive(&g_lock);
+    bool start = !g_started && hostPort && hostPort[0];
+    if (start) {
+        g_started = true;
+        strncpy_s(g_hostPort, hostPort, _TRUNCATE);
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (!start) return;
+    if (!Relay_SelfTest()) {
+        AcquireSRWLockExclusive(&g_lock);
+        g_started = false;
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
+    HANDLE t = CreateThread(NULL, 0, NetThread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+}
+
+bool Relay_Enabled() {
+    AcquireSRWLockShared(&g_lock);
+    bool on = g_started;
+    ReleaseSRWLockShared(&g_lock);
+    return on;
+}
+
+static void SetIdentityPart(char* dst, size_t cap, const char* v) {
+    AcquireSRWLockExclusive(&g_lock);
+    if (strcmp(dst, v) != 0 || dst == g_room) {  // every SetRoomID is a (re)join: re-authenticate
+        strncpy_s(dst, cap, v, _TRUNCATE);
+        g_identityGen++;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void Relay_SetUser(const char* v) { SetIdentityPart(g_user, sizeof g_user, v); }
+void Relay_SetRoom(const char* v) { SetIdentityPart(g_room, sizeof g_room, v); }
+
+void Relay_SetToken(const char* tok) {
+    // The buffer is the hex token followed by NULs; keep only hex digits.
+    char clean[sizeof g_token] = {};
+    size_t n = 0;
+    for (; tok[n] && n + 1 < sizeof clean; n++) {
+        char c = tok[n];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) break;
+        clean[n] = c;
+    }
+    SetIdentityPart(g_token, sizeof g_token, clean);
+    SecureZeroMemory(clean, sizeof clean);
+}
+
+void Relay_SetPosition(int x, int y, int z) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_pos[0] = x, g_pos[1] = y, g_pos[2] = z;
+    g_stateGen++;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void Relay_SetRecvRange(int range) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_range = range;
+    g_stateGen++;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void Relay_SetTeam(int mode, int id) {
+    AcquireSRWLockExclusive(&g_lock);
+    if (mode != INT_MIN) g_teamMode = mode;
+    if (id != INT_MIN) g_teamId = id;
+    g_stateGen++;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void Relay_SendFrame(const short* pcm, int bytes, int channels) {
+    if (channels < 1) channels = 1;
+    int frames = bytes / 2 / channels;
+    if (frames < kPcmSamples * 3) return;  // expect 960 frames (20 ms at 48 kHz)
+    unsigned char m[6 + kPcmSamples * 2];
+    m[0] = mAudio;
+    // 48 kHz -> 16 kHz mono: average each group of 3 frames across all channels.
+    for (int i = 0; i < kPcmSamples; i++) {
+        int acc = 0;
+        for (int f = 0; f < 3; f++)
+            for (int ch = 0; ch < channels; ch++) acc += pcm[(3 * i + f) * channels + ch];
+        short v = (short)(acc / (3 * channels));
+        m[6 + 2 * i] = (unsigned char)v;  // little-endian samples
+        m[7 + 2 * i] = (unsigned char)((unsigned short)v >> 8);
+    }
+    m[5] = 0;  // codec 0: 16 kHz mono PCM
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_authed) {
+        PutU32(m + 1, ++g_frameSeq);
+        SendSealedLocked(m, sizeof m);
+        InterlockedIncrement(&g_framesSent);
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+int Relay_GetPeers(char ids[kRelayMaxPeers][kRelayIdLen], uint32_t* version) {
+    AcquireSRWLockShared(&g_lock);
+    int n = g_peerCount;
+    memcpy(ids, g_peers, sizeof g_peers);
+    if (version) *version = g_peersVersion;
+    ReleaseSRWLockShared(&g_lock);
+    return n;
+}
+
+bool Relay_IsPeer(const char* id) {
+    AcquireSRWLockShared(&g_lock);
+    bool found = false;
+    for (int i = 0; i < g_peerCount && !found; i++) found = !strcmp(g_peers[i], id);
+    ReleaseSRWLockShared(&g_lock);
+    return found;
+}
+
+int Relay_PopFrame(const char* id, short* out, int bytes, int channels) {
+    memset(out, 0, (size_t)bytes);
+    if (channels < 1) channels = 1;
+    short frame[kPcmSamples];
+    bool have = false;
+    AcquireSRWLockExclusive(&g_lock);
+    Speaker* s = FindSpeaker(id, false);
+    if (s) {
+        if (!s->playing && s->count >= kJitterStart) s->playing = true;
+        if (s->playing && s->count > 0) {
+            memcpy(frame, s->frames[s->head], sizeof frame);
+            s->head = (s->head + 1) % kJitterFrames;
+            s->count--;
+            have = true;
+        } else {
+            s->playing = false;  // ran dry: buffer up again before playing
+        }
+    }
+    int level = 0;
+    if (have) {
+        int raw = LevelOfRms(Rms16(frame, kPcmSamples));
+        LONG held = s->level - 3;
+        s->level = raw > held ? raw : (held > 0 ? held : 0);
+        level = s->level;
+    } else if (s) {
+        s->level = s->level > 3 ? s->level - 3 : 0;
+        level = s->level;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (!have) return level;
+    // 16 kHz -> 48 kHz: linear interpolation, the same value on every channel.
+    int frames = bytes / 2 / channels;
+    for (int f = 0; f < frames; f++) {
+        int i = f / 3, k = f % 3;
+        int a = frame[i < kPcmSamples ? i : kPcmSamples - 1];
+        int b = frame[i + 1 < kPcmSamples ? i + 1 : kPcmSamples - 1];
+        short v = (short)(a + (b - a) * k / 3);
+        for (int ch = 0; ch < channels; ch++) out[f * channels + ch] = v;
+    }
+    return level;
+}
+
+int Relay_Level(const char* id) {
+    AcquireSRWLockShared(&g_lock);
+    Speaker* s = FindSpeaker(id, false);
+    int level = s ? (int)s->level : 0;
+    ReleaseSRWLockShared(&g_lock);
+    return level;
+}

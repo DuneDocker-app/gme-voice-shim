@@ -19,8 +19,8 @@ mkdir out\gen out\obj out\bin || exit /b 1
 python -I gen_thunks.py "%EXPORTS%" out\gen || exit /b 1
 
 ml64 /nologo /c /Fo out\obj\thunks.obj out\gen\thunks.asm || exit /b 1
-cl /nologo /c /O2 /MT /W4 /WX /GS /guard:cf /Iout\gen /Fo:out\obj\ src\proxy.cpp src\overrides.cpp || exit /b 1
-link /nologo /DLL /GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /DEF:out\gen\exports.def /OUT:out\bin\gmesdk.dll out\obj\proxy.obj out\obj\overrides.obj out\obj\thunks.obj kernel32.lib || exit /b 1
+cl /nologo /c /O2 /MT /W4 /WX /GS /guard:cf /Iout\gen /Fo:out\obj\ src\proxy.cpp src\overrides.cpp src\relay.cpp || exit /b 1
+link /nologo /DLL /GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /DEF:out\gen\exports.def /OUT:out\bin\gmesdk.dll out\obj\proxy.obj out\obj\overrides.obj out\obj\relay.obj out\obj\thunks.obj kernel32.lib ws2_32.lib bcrypt.lib || exit /b 1
 
 cl /nologo /O2 /MT /W4 /LD /Fo:out\obj\ /Fe:out\bin\fake_real.dll tests\fake_real.cpp || exit /b 1
 cl /nologo /O2 /MT /W4 /EHsc /Fo:out\obj\ /Fe:out\bin\smoke.exe tests\smoke.cpp || exit /b 1

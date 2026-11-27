@@ -95,6 +95,27 @@ To see what reaches Wwise, create `%USERPROFILE%\Desktop\TRAE_DBG_DUMP\` contain
 48 kHz stereo 16-bit, flushed when the game exits. `tools\pcmstat.py <file>` prints the
 level and pitch per second.
 
+## Voice relay client (`relay=`)
+
+`relay=host:port` (with `fake_join=1`) connects to the self-hosted voice relay
+(`runtime/voice-relay` in the selfhost-docker repo; its `protocol.go` is the wire spec) instead of
+looping audio back:
+
+- The game's `SetUserID`, `SetRoomID` and `SetAuthKey` (the Director's GME token, kept in memory
+  only and never logged), `SetSelfPosition` and the range/team calls go to the relay.
+- The session starts with X25519 (BCrypt curve25519; the scalar must be clamped, and BCrypt returns
+  the shared secret byte-reversed, which a startup self-test against RFC 7748 checks), then
+  HKDF-SHA256 and AES-128-GCM. The token only travels inside that channel.
+- While push-to-talk is held and the gate is open, each 20 ms mic frame goes out as 16 kHz mono
+  PCM. The relay's in-range speakers are announced as category 102 (and a 103 when one leaves),
+  and each bound receiver gets that speaker's audio through a 3-frame jitter buffer, upsampled to
+  48 kHz. `GetAudioRecvStreamLevel(id)` reports that speaker's level.
+- Log lines start with `# [relay]`.
+
+`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe>` runs a local relay and two proxy instances that
+must hear each other. Install with
+`install-proxy.ps1 -Overrides fake_join -Relay voice.example.com:19790`.
+
 ## Running it in the game (test PC only)
 
 Only use this with BattlEye off and on a test server. A modified client file on an official

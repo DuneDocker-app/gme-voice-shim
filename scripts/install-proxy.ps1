@@ -14,7 +14,8 @@ param(
     [string]$ExpectedSha256 = '523D2EB6AADCEC767776482DE717F000835895B330F7654B85113E5110E717D4',
     [string[]]$Overrides = @(),
     [string[]]$Speakers = @(),  # e.g. 10001-10020,13628: fake_speakers (needs fake_join)
-    [switch]$Talk            # speaker_talk: follow each 102 with a 103 (needs -Speakers)
+    [switch]$Talk,           # speaker_talk: follow each 102 with a 103 (needs -Speakers)
+    [string]$Relay = ''      # host:port of the voice relay (needs fake_join)
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'find-game.ps1')
@@ -32,6 +33,10 @@ if ($Speakers) {
     if ($Overrides -notcontains 'fake_join') { throw '-Speakers needs -Overrides fake_join.' }
 }
 if ($Talk -and -not $Speakers) { throw '-Talk needs -Speakers.' }
+if ($Relay) {
+    if ($Relay -notmatch '^[A-Za-z0-9.-]+:\d{1,5}$') { throw "-Relay must look like host:port, e.g. voice.example.com:19790." }
+    if ($Overrides -notcontains 'fake_join') { throw '-Relay needs -Overrides fake_join.' }
+}
 
 $bin = Join-Path $GameDir 'DuneSandbox\Plugins\TencentGME_Wwise\ThirdParty\x64_vc160\Release\bin'
 $dll = Join-Path $bin 'gmesdk.dll'
@@ -62,8 +67,9 @@ if ($Overrides.Count -gt 0) {
     $lines = @('[overrides]') + ($Overrides | ForEach-Object { "$_=1" })
     if ($Speakers) { $lines += "fake_speakers=$Speakers" }
     if ($Talk) { $lines += 'speaker_talk=1' }
+    if ($Relay) { $lines += "relay=$Relay" }
     Set-Content -Path $ini -Value $lines -Encoding ascii
-    Write-Host "Overrides enabled: $($Overrides -join ', ')$(if ($Speakers) { "; fake_speakers=$Speakers" })"
+    Write-Host "Overrides enabled: $($Overrides -join ', ')$(if ($Speakers) { "; fake_speakers=$Speakers" })$(if ($Relay) { "; relay=$Relay" })"
 } else {
     Write-Host 'Overrides: none (plain logging proxy).'
 }

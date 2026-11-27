@@ -22,6 +22,11 @@
 //            loopback=1, else the beep. Replaces the slot4 and speaker_tone paths.
 //            speaker_talk=1 follows each 102 with a category 103 for the same id on the next
 //            idle poll (103 looks the id up in the game's speaker map; meaning unconfirmed).
+// relay=host:port (needs fake_join): the speaker list comes from the self-hosted voice relay
+//            instead of fake_speakers. The game's SetUserID/SetRoomID/SetAuthKey, position and
+//            range calls go to the relay; captured mic frames go to it while push-to-talk is held
+//            and the gate is open; in-range speakers are announced as 102 (and a 103 when one
+//            leaves), and each bound receiver is fed that speaker's audio from the relay.
 // Event layout (Phase 1b/2a): GetMessage(rcx stamp*, rdx category*, r8 {code, category}*,
 // r9 text, 5th = text length). The game zeroes *rdx and the first 8 bytes of *r8 before each
 // poll and treats nonzero values as a message; the return value is not what it checks.
@@ -29,6 +34,7 @@
 
 #include "gmecall.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +42,7 @@
 #include <time.h>
 
 #include "names.h"
+#include "relay.h"
 
 static const int kCatRoom = 101;
 static const int kCatError = 1;
@@ -52,16 +59,19 @@ static const int kMaxFrameBytes = 3840 * 4;
 struct Config {
     bool fakeJoin, tone, loopback, speakerTone, speakerTalk, recvGate;
     int enteredCode, roomState, speakerIntervalMs, speakerCode, speakerCount, levelGateDb, loopbackGainPct;
-    char sendVtbl[96], recvVtbl[96], fakeOpenId[64];
+    char sendVtbl[96], recvVtbl[96], fakeOpenId[64], relay[128];
     char speakers[kMaxSpeakers][16];
 };
+static bool g_relayOn;  // relay= set together with fake_join
 typedef int (*OnReceivingFn)(void* self, const char* openId, const short* pcm, int bytes, int rate);
 static Config g_cfg;
 static bool g_any;
 
 static int g_idxGetMessage = -1, g_idxGetRoomState = -1, g_idxSetRoomID = -1,
            g_idxSetUserID = -1, g_idxSetAppID = -1, g_idxGetRecvOpenId = -1,
-           g_idxSetRecvOpenId = -1, g_idxSendLevel = -1, g_idxRecvLevel = -1, g_idxSendStream = -1;
+           g_idxSetRecvOpenId = -1, g_idxSendLevel = -1, g_idxRecvLevel = -1, g_idxSendStream = -1,
+           g_idxSetAuthKey = -1, g_idxSetSelfPosition = -1, g_idxSetRecvRange = -1, g_idxSetTeamMode = -1,
+           g_idxSetTeamID = -1;
 // Push-to-talk: TencentGME's send source calls RefEnableSendStream(1) when V is pressed and (0)
 // on release. The mic is captured all the time, so only frames while this is on are speech.
 static volatile LONG g_sendRefs;
@@ -164,8 +174,12 @@ void Ov_Init(const wchar_t* dllDir) {
     if (g_cfg.loopbackGainPct < 0 || g_cfg.loopbackGainPct > 100) g_cfg.loopbackGainPct = 50;
     // Signed: GetPrivateProfileIntW parses "-36" as -36.
     g_cfg.levelGateDb = (int)GetPrivateProfileIntW(L"overrides", L"level_gate_db", -50, ini);
+    GetPrivateProfileStringW(L"overrides", L"relay", L"", w, 96, ini);
+    _snprintf_s(g_cfg.relay, sizeof g_cfg.relay, _TRUNCATE, "%ls", w);
+    g_relayOn = g_cfg.relay[0] && g_cfg.fakeJoin;
+    if (g_cfg.relay[0] && !g_cfg.fakeJoin) GmeProxy_Logf("# [override] relay= needs fake_join=1: relay off\r\n");
     g_any = g_cfg.fakeJoin || g_cfg.tone || g_cfg.loopback || g_cfg.speakerTone ||
-            g_cfg.speakerCount > 0;
+            g_cfg.speakerCount > 0 || g_relayOn;
 
     for (int i = 0; i < GMEPROXY_COUNT; i++) {
         const char* n = kGmeNames[i];
@@ -179,6 +193,16 @@ void Ov_Init(const wchar_t* dllDir) {
         if (!strcmp(n, "GMESDK_GetAudioRecvStreamLevel")) g_idxRecvLevel = i;
         if (!strcmp(n, "GMESDK_RefEnableSendStream")) g_idxSendStream = i;
         if (!strcmp(n, "GMESDK_ReceivePlugin_SetReceiveOpenIDWithGameObjectID")) g_idxSetRecvOpenId = i;
+        if (!strcmp(n, "GMESDK_SetAuthKey")) g_idxSetAuthKey = i;
+        if (!strcmp(n, "GMESDK_SetSelfPosition")) g_idxSetSelfPosition = i;
+        if (!strcmp(n, "GMESDK_SetRangeAudioRecvRange")) g_idxSetRecvRange = i;
+        if (!strcmp(n, "GMESDK_SetRangeAudioTeamMode")) g_idxSetTeamMode = i;
+        if (!strcmp(n, "GMESDK_SetRangeAudioTeamID")) g_idxSetTeamID = i;
+    }
+    if (g_relayOn) {
+        GmeProxy_Logf("# [override] relay=%s\r\n", g_cfg.relay);
+        Relay_Start(g_cfg.relay);
+        g_relayOn = Relay_Enabled();  // off if the crypto self-test failed
     }
     if (g_cfg.speakerCount > 0)
         GmeProxy_Logf("# [override] fake_speakers %s..%s (%d ids) every %d ms, code=%d talk=%d recv_gate=%d "
@@ -248,13 +272,17 @@ static void HoldLevel(volatile LONG* v, int level) {
     InterlockedExchange(v, level > held ? level : (held > 0 ? held : 0));
 }
 
-// One of our fake_speakers ids, and not our own OpenID.
+// Speakers come from fake_speakers or the relay.
+static bool SpeakersOn() { return g_cfg.speakerCount > 0 || g_relayOn; }
+
+// One of our fake_speakers ids (or a relay peer), and not our own OpenID.
 static bool IsFakeSpeaker(const char* id) {
     if (!id[0]) return false;
     AcquireSRWLockShared(&g_joinLock);
     bool self = !strcmp(id, g_user);
     ReleaseSRWLockShared(&g_joinLock);
     if (self) return false;
+    if (g_relayOn) return Relay_IsPeer(id);
     for (int k = 0; k < g_cfg.speakerCount; k++)
         if (!strcmp(id, g_cfg.speakers[k])) return true;
     return false;
@@ -347,21 +375,36 @@ static void FeedBoundSpeaker(GmeCall* c, int wrap) {
     ReleaseSRWLockExclusive(&g_bindLock);
     if (!id[0]) return;
     short pcm[kMaxFrameBytes / 2];
-    FillSpeakerAudio(pcm, bytes, channels);
+    if (g_relayOn) Relay_PopFrame(id, pcm, bytes, channels);
+    else FillSpeakerAudio(pcm, bytes, channels);
     OnReceivingFn onReceiving =
         (OnReceivingFn)g_gmeproxy_real[GMEPROXY_COUNT + wrap * GMEPROXY_DELEGATE_SLOTS + 3];
     int r = onReceiving((void*)self, id, pcm, bytes, rate);
     if (logNow)
         GmeProxy_Logf("# [override] speaker slot3 Delegate%d goid=%llu openid=%s ret=%d %s rms=%d bytes=%d\r\n",
-                      wrap, (unsigned long long)goid, id, r, g_cfg.loopback ? "loopback" : "tone",
-                      Rms(pcm, bytes / 2), bytes);
+                      wrap, (unsigned long long)goid, id, r,
+                      g_relayOn ? "relay" : g_cfg.loopback ? "loopback" : "tone", Rms(pcm, bytes / 2), bytes);
 }
 
 void Ov_Before(GmeCall* c) {
     if (!g_any) return;
     int i = (int)c->idx;
     if (i < GMEPROXY_COUNT) {
-        if (i == g_idxSetRecvOpenId && g_cfg.speakerCount > 0) RecordBinding(c->gpr[0], c->gpr[1]);
+        if (i == g_idxSetRecvOpenId && SpeakersOn()) RecordBinding(c->gpr[0], c->gpr[1]);
+        if (g_relayOn) {
+            if (i == g_idxSetAuthKey) {
+                // The Director's token: hex, NUL-padded. Memory only, never logged.
+                char tok[600];
+                CopyArgString(c->gpr[0], tok, sizeof tok);
+                Relay_SetToken(tok);
+                SecureZeroMemory(tok, sizeof tok);
+            }
+            if (i == g_idxSetSelfPosition)
+                Relay_SetPosition((int)c->gpr[0], (int)c->gpr[1], (int)c->gpr[2]);
+            if (i == g_idxSetRecvRange) Relay_SetRecvRange((int)c->gpr[0]);
+            if (i == g_idxSetTeamMode) Relay_SetTeam((int)c->gpr[0], INT_MIN);
+            if (i == g_idxSetTeamID) Relay_SetTeam(INT_MIN, (int)c->gpr[0]);
+        }
         if (i == g_idxSendStream) {
             LONG refs = (c->gpr[0] & 0xffffffff) ? InterlockedIncrement(&g_sendRefs)
                                                  : InterlockedDecrement(&g_sendRefs);
@@ -381,6 +424,8 @@ void Ov_Before(GmeCall* c) {
                 g_join = kRoomSet;
             }
             ReleaseSRWLockExclusive(&g_joinLock);
+            if (g_relayOn && i == g_idxSetUserID) Relay_SetUser(v);
+            if (g_relayOn && i == g_idxSetRoomID) Relay_SetRoom(v);
         }
         return;
     }
@@ -397,7 +442,7 @@ void Ov_Before(GmeCall* c) {
         }
         return;
     }
-    if (g_cfg.speakerCount > 0) {
+    if (SpeakersOn()) {
         if (slot == 4 && wrap >= 0 && wrap < GMEPROXY_DELEGATE_MAX && g_isRecv[wrap])
             FeedBoundSpeaker(c, wrap);
         return;
@@ -450,6 +495,23 @@ void Ov_Before(GmeCall* c) {
     }
 }
 
+// True the first time (id, category) is seen in a minute.
+static bool LogOncePerMinute(const char* id, int category) {
+    static struct { char id[16]; int cat; ULONGLONG at; } s_seen[128];
+    ULONGLONG now = GetTickCount64();
+    int slot = -1, oldest = 0;
+    for (int k = 0; k < 128; k++) {
+        if (s_seen[k].cat == category && !strcmp(s_seen[k].id, id)) slot = k;
+        if (s_seen[k].at < s_seen[oldest].at) oldest = k;
+    }
+    if (slot >= 0 && now - s_seen[slot].at < 60000) return false;
+    if (slot < 0) slot = oldest;
+    strncpy_s(s_seen[slot].id, id, _TRUNCATE);
+    s_seen[slot].cat = category;
+    s_seen[slot].at = now;
+    return true;
+}
+
 static void RewriteMessage(GmeCall* c) {
     uint64_t stampP = c->gpr[0], catP = c->gpr[1], pairP = c->gpr[2], msgP = c->gpr[3];
     int len = (int)(c->stackArgs[0] & 0xffffffff);
@@ -490,12 +552,45 @@ static void RewriteMessage(GmeCall* c) {
         injected = entering ? "injected entering" : "injected entered";
     }
     char announce[48] = "", talked[16] = "";
-    if (st == kEntered && g_cfg.speakerCount > 0 && msgOk && *catOut == 0 && pair[0] == 0 &&
+    // The ids to announce: fake_speakers, or the relay's in-range speakers. A relay speaker who
+    // leaves gets a 103, which makes the game drop its speaker record.
+    static char s_ids[kMaxSpeakers][16], s_leaving[kRelayMaxPeers][16];
+    static int s_idCount, s_leavingCount;
+    static uint32_t s_peersVersion = 0xffffffff;
+    if (g_relayOn) {
+        char ids[kRelayMaxPeers][kRelayIdLen];
+        uint32_t ver;
+        int n = Relay_GetPeers(ids, &ver);
+        if (ver != s_peersVersion) {
+            for (int a = 0; a < s_idCount; a++) {
+                bool still = false;
+                for (int b = 0; b < n; b++) still |= !strcmp(s_ids[a], ids[b]);
+                if (!still && s_leavingCount < kRelayMaxPeers) strncpy_s(s_leaving[s_leavingCount++], s_ids[a], _TRUNCATE);
+            }
+            memcpy(s_ids, ids, sizeof ids);
+            s_idCount = n;
+            s_peersVersion = ver;
+            if (g_nextSpeaker >= n) g_nextSpeaker = 0;
+        }
+    } else if (s_idCount != g_cfg.speakerCount) {
+        memcpy(s_ids, g_cfg.speakers, sizeof g_cfg.speakers);
+        s_idCount = g_cfg.speakerCount;
+    }
+    if (st == kEntered && (s_idCount > 0 || s_leavingCount > 0) && msgOk && *catOut == 0 && pair[0] == 0 &&
         pair[1] == 0) {
-        // One fake speaker per idle poll, spread so each id comes round every interval.
+        // One speaker per idle poll, spread so each id comes round every interval.
         ULONGLONG now = GetTickCount64();
-        ULONGLONG gap = (ULONGLONG)g_cfg.speakerIntervalMs / (ULONGLONG)g_cfg.speakerCount;
-        if (g_pendingTalk[0]) {
+        ULONGLONG gap = (ULONGLONG)g_cfg.speakerIntervalMs / (ULONGLONG)(s_idCount > 0 ? s_idCount : 1);
+        if (s_leavingCount > 0) {
+            const char* id = s_leaving[--s_leavingCount];
+            *catOut = kCatTalk;
+            pair[0] = g_cfg.speakerCode;
+            pair[1] = kCatTalk;
+            strncpy_s((char*)msgP, (size_t)len, id, _TRUNCATE);
+            if (GmeProxy_Writable(stampP, 4)) *(int*)stampP = (int)time(NULL);
+            c->retRax = 0;
+            strncpy_s(talked, id, _TRUNCATE);
+        } else if (g_pendingTalk[0]) {
             // The 103 for the id announced on the previous idle poll.
             *catOut = kCatTalk;
             pair[0] = g_cfg.speakerCode;
@@ -505,10 +600,10 @@ static void RewriteMessage(GmeCall* c) {
             c->retRax = 0;
             strncpy_s(talked, g_pendingTalk, _TRUNCATE);
             g_pendingTalk[0] = 0;
-        } else if (now - g_lastAnnounceMs >= gap) {
-            for (int tries = 0; tries < g_cfg.speakerCount; tries++) {
-                const char* id = g_cfg.speakers[g_nextSpeaker];
-                g_nextSpeaker = (g_nextSpeaker + 1) % g_cfg.speakerCount;
+        } else if (s_idCount > 0 && now - g_lastAnnounceMs >= gap) {
+            for (int tries = 0; tries < s_idCount; tries++) {
+                const char* id = s_ids[g_nextSpeaker];
+                g_nextSpeaker = (g_nextSpeaker + 1) % s_idCount;
                 if (!strcmp(id, g_user)) continue;  // the game ignores its own id anyway
                 g_lastAnnounceMs = now;
                 *catOut = kCatSpeaker;
@@ -524,27 +619,13 @@ static void RewriteMessage(GmeCall* c) {
         }
     }
     ReleaseSRWLockExclusive(&g_joinLock);
-    if (announce[0]) {
-        // Logged at most once per id per minute: the poll runs every frame.
-        static ULONGLONG s_lastLog[kMaxSpeakers];
-        int k = g_nextSpeaker == 0 ? g_cfg.speakerCount - 1 : g_nextSpeaker - 1;
-        ULONGLONG now = GetTickCount64();
-        if (s_lastLog[k] == 0 || now - s_lastLog[k] >= 60000) {
-            s_lastLog[k] = now;
-            GmeProxy_Logf("# [override] GetMessage announced speaker %s (category %d, code %d)\r\n", announce,
-                          kCatSpeaker, g_cfg.speakerCode);
-        }
-    }
-    if (talked[0]) {
-        static ULONGLONG s_lastTalkLog[kMaxSpeakers];
-        int k = g_nextSpeaker == 0 ? g_cfg.speakerCount - 1 : g_nextSpeaker - 1;
-        ULONGLONG now = GetTickCount64();
-        if (s_lastTalkLog[k] == 0 || now - s_lastTalkLog[k] >= 60000) {
-            s_lastTalkLog[k] = now;
-            GmeProxy_Logf("# [override] GetMessage talk %s (category %d, code %d)\r\n", talked, kCatTalk,
-                          g_cfg.speakerCode);
-        }
-    }
+    // Logged at most once per id per minute: the poll runs every frame.
+    if (announce[0] && LogOncePerMinute(announce, kCatSpeaker))
+        GmeProxy_Logf("# [override] GetMessage announced speaker %s (category %d, code %d)\r\n", announce,
+                      kCatSpeaker, g_cfg.speakerCode);
+    if (talked[0] && LogOncePerMinute(talked, kCatTalk))
+        GmeProxy_Logf("# [override] GetMessage talk %s (category %d, code %d)\r\n", talked, kCatTalk,
+                      g_cfg.speakerCode);
     if (note[0] || injected)
         GmeProxy_Logf("# [override] GetMessage %s%s%s\r\n", note, note[0] && injected ? ", " : "",
                       injected ? injected : "");
@@ -565,10 +646,10 @@ void Ov_After(GmeCall* c) {
         if (!g_cfg.fakeJoin) return;
         if (i == g_idxGetMessage) RewriteMessage(c);
         if (i == g_idxSendLevel) c->retRax = (uint64_t)(unsigned)g_sendLevel;
-        if (i == g_idxRecvLevel && g_cfg.speakerCount > 0) {
+        if (i == g_idxRecvLevel && SpeakersOn()) {
             char id[16];
             CopyArgString(c->gpr[0], id, sizeof id);
-            if (IsFakeSpeaker(id)) c->retRax = (uint64_t)(unsigned)g_recvLevel;
+            if (IsFakeSpeaker(id)) c->retRax = (uint64_t)(unsigned)(g_relayOn ? Relay_Level(id) : g_recvLevel);
         }
         if (i == g_idxGetRoomState) {
             AcquireSRWLockShared(&g_joinLock);
@@ -615,6 +696,13 @@ void Ov_After(GmeCall* c) {
             if (speech) g_speechHang = kHangFrames;
             else if (g_speechHang > 0) g_speechHang--;
             gateOpen = !g_cfg.recvGate || g_speechHang > 0;
+        }
+        if (g_relayOn && gateOpen && g_sendRefs > 0) {
+            // slot6's third argument is the format {rate, channels, bits}.
+            int channels = 2;
+            uint64_t fmt = c->gpr[3];
+            if (GmeProxy_ReadableRange(fmt, 8)) channels = ((const int*)fmt)[1];
+            if (channels >= 1 && channels <= 8) Relay_SendFrame((const short*)buf, bytes, channels);
         }
         if (g_cfg.loopback) {
             AcquireSRWLockExclusive(&g_ringLock);
