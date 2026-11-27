@@ -22,6 +22,13 @@ void GmeProxy_Logf(const char* fmt, ...);
 bool GmeProxy_Writable(uint64_t addr, size_t len);
 bool GmeProxy_ReadableRange(uint64_t addr, size_t len);
 
+// Microphone capture (miccap.cpp): WASAPI, 48 kHz mono 16-bit, 20 ms frames of 960 samples.
+static const int kMicFrameSamples = 960;
+enum MicState { kMicOff, kMicStarting, kMicRunning, kMicFailed };
+void Mic_Start(const char* deviceIdUtf8);  // empty or unknown id: default communications mic
+bool Mic_Pop(short* frame);                // next queued frame; false if none is ready
+MicState Mic_GetState();
+
 // Overrides (overrides.cpp). All are no-ops unless gmeshim.ini enables them.
 void Ov_Init(const wchar_t* dllDir);
 void Ov_DelegateWrapped(int wrapIndex, void** origVtbl, const char* vtblDesc);

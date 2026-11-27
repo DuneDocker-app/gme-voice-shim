@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'find-game.ps1')
 if (-not $GameDir) { $GameDir = Find-DuneGameDir }
 
-$allowedOverrides = 'fake_join', 'tone', 'loopback', 'speaker_tone'
+$allowedOverrides = 'fake_join', 'tone', 'loopback', 'speaker_tone', 'replay'
 $Overrides = @($Overrides | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
 foreach ($o in $Overrides) {
     if ($allowedOverrides -notcontains $o) { throw "Unknown override '$o'. Allowed: $($allowedOverrides -join ', ')." }

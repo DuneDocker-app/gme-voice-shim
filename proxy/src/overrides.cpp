@@ -52,6 +52,8 @@ static const int kMaxFrameBytes = 3840 * 4;
 struct Config {
     bool fakeJoin, tone, loopback, speakerTone, speakerTalk, recvGate;
     int enteredCode, roomState, speakerIntervalMs, speakerCode, speakerCount, levelGateDb, loopbackGainPct;
+    bool agc, replay, micCapture;
+    int agcTargetRms, agcMaxGain;
     char sendVtbl[96], recvVtbl[96], fakeOpenId[64];
     char speakers[kMaxSpeakers][16];
 };
@@ -61,7 +63,8 @@ static bool g_any;
 
 static int g_idxGetMessage = -1, g_idxGetRoomState = -1, g_idxSetRoomID = -1,
            g_idxSetUserID = -1, g_idxSetAppID = -1, g_idxGetRecvOpenId = -1,
-           g_idxSetRecvOpenId = -1, g_idxSendLevel = -1, g_idxRecvLevel = -1, g_idxSendStream = -1;
+           g_idxSetRecvOpenId = -1, g_idxSendLevel = -1, g_idxRecvLevel = -1, g_idxSendStream = -1,
+           g_idxSelectMic = -1;
 // Push-to-talk: TencentGME's send source calls RefEnableSendStream(1) when V is pressed and (0)
 // on release. The mic is captured all the time, so only frames while this is on are speech.
 static volatile LONG g_sendRefs;
@@ -72,6 +75,7 @@ static volatile LONG g_sendLevel;
 // speaker, and the real SDK says 0 outside a real room.
 static volatile LONG g_recvLevel;
 static double g_noiseFloor;  // send-side rms noise floor for the adaptive gate
+static double g_agcGain = 1.0;
 static short g_speakerFrame[kMaxFrameBytes / 2];
 static ULONGLONG g_lastSpeakerMs;
 static int g_sendWrap = -1, g_recvWrap = -1;
@@ -162,6 +166,13 @@ void Ov_Init(const wchar_t* dllDir) {
     g_cfg.recvGate = GetPrivateProfileIntW(L"overrides", L"recv_gate", 1, ini) != 0;
     g_cfg.loopbackGainPct = (int)GetPrivateProfileIntW(L"overrides", L"loopback_gain_pct", 50, ini);
     if (g_cfg.loopbackGainPct < 0 || g_cfg.loopbackGainPct > 100) g_cfg.loopbackGainPct = 50;
+    g_cfg.agc = GetPrivateProfileIntW(L"overrides", L"agc", 1, ini) != 0;
+    g_cfg.replay = GetPrivateProfileIntW(L"overrides", L"replay", 0, ini) != 0;
+    g_cfg.micCapture = GetPrivateProfileIntW(L"overrides", L"mic_capture", 1, ini) != 0;
+    g_cfg.agcTargetRms = (int)GetPrivateProfileIntW(L"overrides", L"agc_target_rms", 4000, ini);
+    if (g_cfg.agcTargetRms < 100 || g_cfg.agcTargetRms > 20000) g_cfg.agcTargetRms = 4000;
+    g_cfg.agcMaxGain = (int)GetPrivateProfileIntW(L"overrides", L"agc_max_gain", 16, ini);
+    if (g_cfg.agcMaxGain < 1 || g_cfg.agcMaxGain > 64) g_cfg.agcMaxGain = 16;
     // Signed: GetPrivateProfileIntW parses "-36" as -36.
     g_cfg.levelGateDb = (int)GetPrivateProfileIntW(L"overrides", L"level_gate_db", -50, ini);
     g_any = g_cfg.fakeJoin || g_cfg.tone || g_cfg.loopback || g_cfg.speakerTone ||
@@ -178,14 +189,15 @@ void Ov_Init(const wchar_t* dllDir) {
         if (!strcmp(n, "GMESDK_GetAudioSendStreamLevel")) g_idxSendLevel = i;
         if (!strcmp(n, "GMESDK_GetAudioRecvStreamLevel")) g_idxRecvLevel = i;
         if (!strcmp(n, "GMESDK_RefEnableSendStream")) g_idxSendStream = i;
+        if (!strcmp(n, "GMESDK_SelectMicDeviceByDevId")) g_idxSelectMic = i;
         if (!strcmp(n, "GMESDK_ReceivePlugin_SetReceiveOpenIDWithGameObjectID")) g_idxSetRecvOpenId = i;
     }
     if (g_cfg.speakerCount > 0)
         GmeProxy_Logf("# [override] fake_speakers %s..%s (%d ids) every %d ms, code=%d talk=%d recv_gate=%d "
-                      "loopback_gain_pct=%d\r\n",
+                      "loopback_gain_pct=%d agc=%d target=%d max_gain=%d\r\n",
                       g_cfg.speakers[0], g_cfg.speakers[g_cfg.speakerCount - 1], g_cfg.speakerCount,
                       g_cfg.speakerIntervalMs, g_cfg.speakerCode, g_cfg.speakerTalk, g_cfg.recvGate,
-                      g_cfg.loopbackGainPct);
+                      g_cfg.loopbackGainPct, g_cfg.agc, g_cfg.agcTargetRms, g_cfg.agcMaxGain);
     GmeProxy_Logf("# [override] fake_join=%d tone=%d loopback=%d speaker_tone=%d fake_openid=%s "
                   "entered_code=%d room_state=%d send_vtbl=%s recv_vtbl=%s level_gate_db=%d\r\n",
                   g_cfg.fakeJoin, g_cfg.tone, g_cfg.loopback, g_cfg.speakerTone, g_cfg.fakeOpenId,
@@ -302,11 +314,59 @@ static void RecordBinding(uint64_t goid, uint64_t openIdP) {
                   (unsigned long long)goid, id[0] ? id : "-", count);
 }
 
-// Audio for one fake speaker frame: our mic 1 s late (loopback=1) or the beep. A frame the
-// recv gate closed (mic noise, not speech) is fed as silence.
+// replay=1: record (after AGC) while V is held, play the take back once after release. Nothing
+// is recorded while playing, so speaker or headphone leakage can't loop. g_ringLock guards it.
+static const int kRecFrames = 500;  // 10 s
+static short g_rec[kRecFrames][kMaxFrameBytes / 2];
+static int g_recLen[kRecFrames];
+static bool g_recOpen[kRecFrames];
+static int g_recCount, g_playPos = -1;
+static bool g_wasTalking;
+
+// Called once per captured frame (20 ms): records or advances playback; returns the level of
+// the frame now playing (0 if none).
+static int ReplayTick(const short* in, int bytes, double gain, bool gateOpen) {
+    bool talking = g_sendRefs > 0;
+    int playingRms = 0;
+    AcquireSRWLockExclusive(&g_ringLock);
+    if (talking) {
+        if (!g_wasTalking) g_recCount = 0;
+        g_playPos = -1;
+        if (g_recCount < kRecFrames) {
+            short* out = g_rec[g_recCount];
+            for (int k = 0; k < bytes / 2; k++) {
+                double v = in[k] * gain;
+                out[k] = (short)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            }
+            g_recLen[g_recCount] = bytes;
+            g_recOpen[g_recCount] = gateOpen;
+            g_recCount++;
+        }
+    } else if (g_wasTalking) {
+        g_playPos = g_recCount > 0 ? 0 : -1;
+    } else if (g_playPos >= 0 && ++g_playPos >= g_recCount) {
+        g_playPos = -1;
+    }
+    g_wasTalking = talking;
+    if (g_playPos >= 0 && g_recOpen[g_playPos])
+        playingRms = Rms(g_rec[g_playPos], g_recLen[g_playPos] / 2) * g_cfg.loopbackGainPct / 100;
+    ReleaseSRWLockExclusive(&g_ringLock);
+    return playingRms;
+}
+
+// Audio for one fake speaker frame: the replayed take (replay=1), our mic 1 s late
+// (loopback=1) or the beep. A frame the recv gate closed (mic noise, not speech) is silence.
 static void FillSpeakerAudio(short* s, int bytes, int channels) {
     memset(s, 0, (size_t)bytes);
-    if (g_cfg.loopback) {
+    if (g_cfg.replay) {
+        AcquireSRWLockShared(&g_ringLock);
+        if (g_playPos >= 0 && g_recOpen[g_playPos]) {
+            int n = g_recLen[g_playPos] < bytes ? g_recLen[g_playPos] : bytes;
+            memcpy(s, g_rec[g_playPos], (size_t)n);
+            for (int i = 0; i < n / 2; i++) s[i] = (short)(s[i] * g_cfg.loopbackGainPct / 100);
+        }
+        ReleaseSRWLockShared(&g_ringLock);
+    } else if (g_cfg.loopback) {
         AcquireSRWLockShared(&g_ringLock);
         long long r = g_ringWritten - kDelayFrames;
         if (r >= 0 && g_ringOpen[r % kRingFrames]) {
@@ -369,6 +429,11 @@ void Ov_Before(GmeCall* c) {
             GmeProxy_Logf("# [override] push-to-talk %s (send refs %ld)\r\n", refs > 0 ? "on" : "off", refs);
         }
         if (!g_cfg.fakeJoin) return;
+        if (i == g_idxSelectMic && g_cfg.micCapture) {
+            char dev[256];
+            CopyArgString(c->gpr[0], dev, sizeof dev);
+            Mic_Start(dev);
+        }
         if (i == g_idxSetAppID || i == g_idxSetUserID || i == g_idxSetRoomID) {
             char v[160];
             CopyArgString(c->gpr[0], v, sizeof v);
@@ -599,6 +664,15 @@ void Ov_After(GmeCall* c) {
         if (!GmeProxy_ReadableRange(info, 4)) return;
         int bytes = *(const int*)info;
         if (bytes <= 0 || bytes > kMaxFrameBytes || !GmeProxy_ReadableRange(buf, (size_t)bytes)) return;
+        // With the shim's own capture running, the frame is the real mic (upmixed to the send
+        // format), not the Wwise mix in buf, which also carries game music and NPC voices.
+        static short micStereo[kMaxFrameBytes / 2];
+        if (g_cfg.fakeJoin && Mic_GetState() == kMicRunning && bytes == kMicFrameSamples * 4) {
+            short mono[kMicFrameSamples];
+            if (!Mic_Pop(mono)) memset(mono, 0, sizeof mono);
+            for (int k = 0; k < kMicFrameSamples; k++) micStereo[2 * k] = micStereo[2 * k + 1] = mono[k];
+            buf = (uint64_t)micStereo;
+        }
         bool gateOpen = true;
         if (g_cfg.fakeJoin) {
             // Adaptive gate: speech is at least 6 dB over the tracked noise floor and above
@@ -612,14 +686,31 @@ void Ov_After(GmeCall* c) {
             double gateAbs = 32767.0 * pow(10.0, g_cfg.levelGateDb / 20.0);
             bool speech = g_sendRefs > 0 && rms > 0 && rms >= gateAbs && rms >= 2.0 * g_noiseFloor;
             HoldLevel(&g_sendLevel, speech ? LevelOf(rms) : 0);
+            // AGC, as GME's own capture path does: on speech frames, steer the gain toward
+            // agc_target_rms (falling fast, rising slowly), capped at agc_max_gain.
+            if (g_cfg.agc && speech) {
+                double desired = (double)g_cfg.agcTargetRms / rms;
+                if (desired < 1.0) desired = 1.0;
+                if (desired > g_cfg.agcMaxGain) desired = g_cfg.agcMaxGain;
+                g_agcGain += (desired - g_agcGain) * (desired < g_agcGain ? 0.3 : 0.05);
+            }
             if (speech) g_speechHang = kHangFrames;
             else if (g_speechHang > 0) g_speechHang--;
             gateOpen = !g_cfg.recvGate || g_speechHang > 0;
+            if (g_cfg.replay)
+                HoldLevel(&g_recvLevel, LevelOf(ReplayTick((const short*)buf, bytes,
+                                                           g_cfg.agc ? g_agcGain : 1.0, gateOpen)));
         }
         if (g_cfg.loopback) {
             AcquireSRWLockExclusive(&g_ringLock);
             int w = (int)(g_ringWritten % kRingFrames);
-            memcpy(g_ring[w], (const void*)buf, (size_t)bytes);
+            const short* in = (const short*)buf;
+            short* out = (short*)g_ring[w];
+            double gain = g_cfg.agc ? g_agcGain : 1.0;
+            for (int k = 0; k < bytes / 2; k++) {
+                double v = in[k] * gain;
+                out[k] = (short)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+            }
             g_ringLen[w] = bytes;
             g_ringOpen[w] = gateOpen;
             g_ringWritten++;

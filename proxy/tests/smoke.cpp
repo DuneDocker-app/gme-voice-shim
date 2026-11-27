@@ -140,7 +140,7 @@ static int RunFake(HMODULE m, const std::string& logDir) {
 
     std::string log = ReadLogs(logDir);
     CHECK(!log.empty());
-    CHECK(log.find("resolved 20/105") != std::string::npos);
+    CHECK(log.find("resolved 21/105") != std::string::npos);
     CHECK(log.find("# [override] no gmeshim.ini: overrides off") != std::string::npos);
     CHECK(log.find("> GMESDK_SetServerAudioRoute") != std::string::npos);
     CHECK(log.find("rdx=str\"route-b\"") != std::string::npos);
@@ -233,6 +233,119 @@ public:
         return 1;
     }
 };
+
+// AGC: quiet speech (400 rms, -38 dBFS) is raised toward agc_target_rms before it is fed.
+static int RunAgc(HMODULE m, const std::string& logDir) {
+    auto setUser = Get<int (*)(const char*)>(m, "GMESDK_SetUserID");
+    auto setRoom = Get<int (*)(const char*)>(m, "GMESDK_SetRoomID");
+    auto poll = Get<int (*)(int*, int*, int*, char*, int)>(m, "GMESDK_GetMessage");
+    auto reg = Get<int (*)(IFakeDelegate*)>(m, "GMESDK_RegisterAudioDelegate");
+    auto pump = Get<int (*)(int)>(m, "GMESDK_Resume");
+    auto bind = Get<int (*)(unsigned long long, const char*)>(
+        m, "GMESDK_ReceivePlugin_SetReceiveOpenIDWithGameObjectID");
+    auto sendStream = Get<int (*)(int)>(m, "GMESDK_RefEnableSendStream");
+    if (!setUser || !setRoom || !poll || !reg || !pump || !bind || !sendStream) return g_failures;
+    setUser("10005");
+    setRoom("room-1");
+    int stamp, cat, pair[2];
+    char msg[1024];
+    for (int i = 0; i < 4; i++) {
+        stamp = cat = pair[0] = pair[1] = 0;
+        msg[0] = 0;
+        poll(&stamp, &cat, pair, msg, 1024);
+    }
+    SendObj send;
+    SpeakerRecvObj other;
+    other.goid = 4242;
+    CHECK(reg(&send) == 1);
+    CHECK(reg(&other) == 1);
+    CHECK(bind(4242, "10006") == 0);
+    sendStream(1);
+    send.noise = 50;  // room noise below the gate sets a low noise floor
+    CHECK(pump(20) == 20);
+    send.noise = 400;  // quiet speech
+    CHECK(pump(100) == 100);
+    // The frame fed now was captured 50 speech frames in: gain 1 + 9 * (1 - 0.95^50) = 9.3,
+    // so 400 * 9.3 = 3720, at loopback_gain_pct=50 about 1860.
+    CHECK(other.firstSample > 1700 && other.firstSample < 2000);
+    std::string log = ReadLogs(logDir);
+    CHECK(log.find("agc=1 target=4000 max_gain=16") != std::string::npos);
+    return g_failures;
+}
+
+// Shared set-up for the replay and mic modes: join, register a send object and a receive
+// object bound to 10006 (game object 4242).
+struct JoinedSession {
+    SendObj send;
+    SpeakerRecvObj other;
+    int (*pump)(int) = nullptr;
+    int (*sendStream)(int) = nullptr;
+};
+
+static bool JoinAndBind(HMODULE m, JoinedSession& js) {
+    auto setUser = Get<int (*)(const char*)>(m, "GMESDK_SetUserID");
+    auto setRoom = Get<int (*)(const char*)>(m, "GMESDK_SetRoomID");
+    auto poll = Get<int (*)(int*, int*, int*, char*, int)>(m, "GMESDK_GetMessage");
+    auto reg = Get<int (*)(IFakeDelegate*)>(m, "GMESDK_RegisterAudioDelegate");
+    auto bind = Get<int (*)(unsigned long long, const char*)>(
+        m, "GMESDK_ReceivePlugin_SetReceiveOpenIDWithGameObjectID");
+    js.pump = Get<int (*)(int)>(m, "GMESDK_Resume");
+    js.sendStream = Get<int (*)(int)>(m, "GMESDK_RefEnableSendStream");
+    if (!setUser || !setRoom || !poll || !reg || !bind || !js.pump || !js.sendStream) return false;
+    setUser("10005");
+    setRoom("room-1");
+    int stamp, cat, pair[2];
+    char msg[1024];
+    for (int i = 0; i < 4; i++) {
+        stamp = cat = pair[0] = pair[1] = 0;
+        msg[0] = 0;
+        poll(&stamp, &cat, pair, msg, 1024);
+    }
+    js.other.goid = 4242;
+    CHECK(reg(&js.send) == 1);
+    CHECK(reg(&js.other) == 1);
+    CHECK(bind(4242, "10006") == 0);
+    return true;
+}
+
+// replay=1: record while V is held, play the take back once after release, record nothing then.
+static int RunReplay(HMODULE m, const std::string&) {
+    JoinedSession js;
+    if (!JoinAndBind(m, js)) return g_failures;
+    js.sendStream(1);
+    CHECK(js.pump(30) == 30);              // frames 1..30 (100..3000 rms) recorded
+    CHECK(js.other.speakerCalls == 30);
+    CHECK(js.other.firstSample == 0);      // nothing plays while V is held
+    js.sendStream(0);
+    CHECK(js.pump(5) == 5);                // 5th tick after release plays frame 5: 500 at 50%
+    CHECK(js.other.firstSample == 250);
+    CHECK(js.pump(40) == 40);              // the 30-frame take has ended; the mic frames since
+    CHECK(js.other.firstSample == 0);      // release (V up) were not recorded
+    return g_failures;
+}
+
+// mic_capture=1: SelectMicDeviceByDevId starts the shim's own WASAPI capture. An unknown ID
+// falls back to the default communications mic. Skipped on a machine with no capture device.
+static int RunMic(HMODULE m, const std::string& logDir) {
+    JoinedSession js;
+    if (!JoinAndBind(m, js)) return g_failures;
+    auto selectMic = Get<int (*)(const char*)>(m, "GMESDK_SelectMicDeviceByDevId");
+    if (!selectMic) return g_failures;
+    selectMic("{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}");
+    js.sendStream(1);
+    for (int i = 0; i < 100; i++) {  // 2 s of real time, so the capture thread delivers frames
+        Sleep(20);
+        js.pump(1);
+    }
+    std::string log = ReadLogs(logDir);
+    if (log.find("[mic] default capture endpoint failed") != std::string::npos) {
+        printf("SKIP: no capture device on this machine\n");
+        return g_failures;
+    }
+    CHECK(log.find("not found") != std::string::npos);  // the bogus ID fell back to the default
+    CHECK(log.find("[mic] capturing ") != std::string::npos);
+    return g_failures;
+}
 
 static int RunSpeakers(HMODULE m, const std::string& logDir) {
     auto setUser = Get<int (*)(const char*)>(m, "GMESDK_SetUserID");
@@ -335,7 +448,7 @@ static int RunSpeakers(HMODULE m, const std::string& logDir) {
     CHECK(sendLevel && sendLevel() == 0);
 
     std::string log = ReadLogs(logDir);
-    CHECK(log.find("fake_speakers 10005..10006 (2 ids) every 100 ms, code=1 talk=1 recv_gate=1 loopback_gain_pct=50") != std::string::npos);
+    CHECK(log.find("fake_speakers 10005..10006 (2 ids) every 100 ms, code=1 talk=1 recv_gate=1 loopback_gain_pct=50 agc=0 target=4000 max_gain=16") != std::string::npos);
     CHECK(log.find("GetMessage announced speaker 10006 (category 102, code 1)") != std::string::npos);
     CHECK(CountOf(log, "GetMessage announced speaker 10006") == 1);  // once a minute
     CHECK(log.find("announced speaker 10005") == std::string::npos);
@@ -459,7 +572,7 @@ static int RunReal(const std::string& logDir) {
 
 int main(int argc, char** argv) {
     if (argc != 3) {
-        printf("usage: smoke.exe fake|real|tone|loopback|speaker|speakers <dir>\n");
+        printf("usage: smoke.exe fake|real|tone|loopback|speaker|speakers|agc|replay|mic <dir>\n");
         return 2;
     }
     std::string mode = argv[1], dir = argv[2], logDir = dir + "\\logs";
@@ -478,6 +591,20 @@ int main(int argc, char** argv) {
         WritePrivateProfileStringA("overrides", "fake_speakers", "10005-10006", ini.c_str());
         WritePrivateProfileStringA("overrides", "speaker_interval_ms", "100", ini.c_str());
         WritePrivateProfileStringA("overrides", "speaker_talk", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "agc", "0", ini.c_str());  // exact sample values below
+    }
+    if (mode == "replay" || mode == "mic") {
+        WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", mode == "replay" ? "replay" : "loopback", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "fake_speakers", "10006", ini.c_str());
+        WritePrivateProfileStringA("overrides", "agc", "0", ini.c_str());
+        if (mode == "replay") WritePrivateProfileStringA("overrides", "mic_capture", "0", ini.c_str());
+    }
+    if (mode == "agc") {
+        WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "loopback", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "fake_speakers", "10006", ini.c_str());
+        WritePrivateProfileStringA("overrides", "speaker_interval_ms", "100", ini.c_str());
     }
     HMODULE m = LoadLibraryA((dir + "\\gmesdk.dll").c_str());
     if (!m) {
@@ -491,6 +618,12 @@ int main(int argc, char** argv) {
         rc = RunOverride(m, logDir, mode);
     } else if (mode == "speakers") {
         rc = RunSpeakers(m, logDir);
+    } else if (mode == "agc") {
+        rc = RunAgc(m, logDir);
+    } else if (mode == "replay") {
+        rc = RunReplay(m, logDir);
+    } else if (mode == "mic") {
+        rc = RunMic(m, logDir);
     } else {
         // Run the proxy's lazy init (load + resolve) without forwarding any call.
         auto init = Get<void (*)()>(m, "GmeProxy_SelfTest");

@@ -122,6 +122,7 @@ EXPORT int GMESDK_ReceivePlugin_GetReceiveOpenIDWithGameObjectID(unsigned long l
 EXPORT int GMESDK_GetAudioSendStreamLevel() { return 0; }
 EXPORT int GMESDK_GetAudioRecvStreamLevel(const char*) { return 0; }
 EXPORT int GMESDK_RefEnableSendStream(int) { return 0; }
+EXPORT int GMESDK_SelectMicDeviceByDevId(const char*) { return 0; }
 
 EXPORT int GMESDK_ReceivePlugin_SetReceiveOpenIDWithGameObjectID(unsigned long long, const char*) {
     return 0;
