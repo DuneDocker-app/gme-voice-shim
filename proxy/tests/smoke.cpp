@@ -180,8 +180,17 @@ public:
     int frame = 0;
     bool mute = false;
     int noise = 0;  // nonzero: a constant hiss of that level instead of the rising "voice"
+    int toneHz = 0;  // nonzero: a 6000-amplitude sine instead (survives a lossy codec)
+    double phase = 0;
     int Send(short* buf, FakeFrameInfo* info, FakeFormat*) override {
         frame++;
+        if (toneHz) {
+            for (int i = 0; i < info->bytes / 4; i++) {
+                buf[2 * i] = buf[2 * i + 1] = (short)(6000 * sin(phase));
+                phase += 2 * 3.14159265358979 * toneHz / 48000;
+            }
+            return 1;
+        }
         short v = mute ? 0 : noise ? (short)noise : (short)(frame * 100);  // "mic"
         for (int i = 0; i < info->bytes / 2; i++) buf[i] = v;
         return 1;
@@ -222,17 +231,29 @@ public:
     long long firstSample = 0;            // +0x10
     char speakerId[32] = {0};             // +0x18
     unsigned long long goid = 0;          // +0x38
-    short matchValue = 0;                 // relay mode: count frames carrying this sample value
+    int matchHz = 0;                      // relay mode: count frames carrying this tone
     int matches = 0;
     int Recv(short*, int, int, int) override {
         mixCalls++;
         return 1;
     }
-    int OnC(long long openId, long long pcm, long long, long long, long long, long long) override {
+    int OnC(long long openId, long long pcm, long long bytes, long long, long long, long long) override {
         speakerCalls++;
         strncpy_s(speakerId, (const char*)openId, _TRUNCATE);
-        firstSample = ((const short*)pcm)[0];
-        if (matchValue && firstSample == matchValue) matches++;
+        const short* s = (const short*)pcm;
+        firstSample = s[0];
+        if (matchHz && bytes >= 8) {
+            // Channel 0 of interleaved stereo: level near the sent 4243 rms, and the zero
+            // crossings of a matchHz tone (2 per cycle over 20 ms).
+            int n = (int)(bytes / 4), crossings = 0;
+            double acc = 0;
+            for (int i = 0; i < n; i++) {
+                acc += (double)s[2 * i] * s[2 * i];
+                if (i && ((s[2 * i] < 0) != (s[2 * i - 2] < 0))) crossings++;
+            }
+            double rms = sqrt(acc / n), want = 2.0 * matchHz * n / 48000.0;
+            if (rms > 2000 && rms < 7000 && crossings > want * 0.75 && crossings < want * 1.25) matches++;
+        }
         return 1;
     }
 };
@@ -363,8 +384,8 @@ static int RunRelayNoMix(HMODULE m, const std::string& logDir) {
 }
 
 // One end of the relay end-to-end test (tests/relay_e2e.ps1 runs two of these against a local
-// relay). Joins as `me` with `token`, talks with a constant "mic" value `myMic`, binds the
-// speaker the relay announces as `peer` (as the game would), and must hear `peerMic` from it.
+// relay). Joins as `me` with `token`, talks with a `myMic` Hz test tone, binds the speaker
+// the relay announces as `peer` (as the game would), and must hear the `peerMic` Hz tone from it.
 static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const char* peer, const char* tok,
                     int myMic, int peerMic) {
     auto setUser = Get<int (*)(const char*)>(m, "GMESDK_SetUserID");
@@ -387,10 +408,10 @@ static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const 
     ptt(1);  // push-to-talk held
 
     SendObj send;
-    send.noise = myMic;
+    send.toneHz = myMic;
     SpeakerRecvObj other;
     other.goid = 4242;
-    other.matchValue = (short)peerMic;
+    other.matchHz = peerMic;
     CHECK(reg(&send) == 1);
     CHECK(reg(&other) == 1);
 
@@ -425,6 +446,9 @@ static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const 
     CHECK(log.find(std::string("[relay] joined as voice ID ") + me) != std::string::npos);
     CHECK(log.find("[relay] 1 speaker(s) in range") != std::string::npos);
     CHECK(log.find(tok) == std::string::npos);  // the token never reaches the log
+    char codec[8] = "1";
+    GetEnvironmentVariableA("SMOKE_RELAY_CODEC", codec, sizeof codec);
+    if (codec[0] == '1') CHECK(log.find("[relay] opus ready (libopus 1.5.2") != std::string::npos);
     return g_failures;
 }
 
@@ -694,6 +718,9 @@ int main(int argc, char** argv) {
         WritePrivateProfileStringA("overrides", "recv_gate", "0", ini.c_str());  // constant test tone
         WritePrivateProfileStringA("overrides", "mic_capture", "0", ini.c_str());
         WritePrivateProfileStringA("overrides", "relay_test_mix", "1", ini.c_str());  // the fake "mic"
+        char codec[8] = "1";
+        GetEnvironmentVariableA("SMOKE_RELAY_CODEC", codec, sizeof codec);
+        WritePrivateProfileStringA("overrides", "relay_codec", codec, ini.c_str());
     }
     if (mode == "relaynomix") {
         // Without relay_test_mix and with no mic capture, nothing may be sent: in the game the

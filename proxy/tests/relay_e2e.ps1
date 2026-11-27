@@ -4,15 +4,18 @@
 .DESCRIPTION
   Starts the relay on 127.0.0.1 with the dummy AppKey the test tokens were made with, then two
   smoke.exe "relay" clients (voice IDs 10005 and 13628) in the same room. Each must be told about
-  the other (category 102), hear the other's constant test "mic" through its bound receiver, and
-  see a non-zero receive level. Build the proxy first (proxy\build.cmd) and the relay for Windows:
+  the other (category 102), hear the other's test tone (440 or 880 Hz) through its bound receiver,
+  and see a non-zero receive level. -Codec 1 (default) sends Opus, -Codec 0 raw 16 kHz PCM.
+  Build the proxy first (proxy\build.cmd) and the relay for Windows:
     cd <selfhost-docker>\runtime\voice-relay
     docker run --rm -v ${PWD}:/src -w /src -e GOOS=windows -e GOARCH=amd64 golang:1.26-alpine go build -o voice-relay.exe .
 #>
 param(
     [Parameter(Mandatory)] [string]$RelayExe,
-    [int]$Port = 19791
+    [int]$Port = 19791,
+    [ValidateSet(0, 1)] [int]$Codec = 1
 )
+$env:SMOKE_RELAY_CODEC = "$Codec"
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $PSScriptRoot '..\out\bin'
 $work = Join-Path ([IO.Path]::GetTempPath()) ("relay-e2e-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -22,9 +25,9 @@ New-Item -ItemType Directory -Force $work | Out-Null
 $key = Join-Path $work 'appkey.txt'
 Set-Content -Path $key -Value '0123456789abcdef' -NoNewline -Encoding ascii
 $players = @(
-    @{ id = '10005'; peer = '13628'; mic = 1111; peerMic = 2222
+    @{ id = '10005'; peer = '13628'; mic = 440; peerMic = 880
        token = '186697DE050BB95E88673A15904746EB653BC6ABB2EFA7C12872BB5A59A86E19D626567C4E5D62E9C85D2AFDCE4773337DA9B9D2696B60B413EFFBC014870445' },
-    @{ id = '13628'; peer = '10005'; mic = 2222; peerMic = 1111
+    @{ id = '13628'; peer = '10005'; mic = 880; peerMic = 440
        token = 'FB844600EF8B34EE30D4CAD805745091B292A54F269EB6604B58FBADF90C88C37826AED8941B57FB9561FD110F57183DAB404B8C7588B3EA37FBCD11ADDB9829' }
 )
 

@@ -1,7 +1,8 @@
 // Client side of the self-hosted voice relay (dune-voice-relay; wire format in the relay's
 // protocol.go). A network thread keeps one encrypted UDP session; the overrides feed it the
 // game's identity, token, position and mic frames, and read back in-range speakers and their
-// audio. Audio travels as 16 kHz mono PCM (codec 0) for now.
+// audio. Audio travels as Opus (codec 1, 48 kHz mono, 24 kbit/s) or, for debugging, 16 kHz mono
+// PCM (codec 0); incoming frames of either codec are accepted.
 #pragma once
 
 #include <stdint.h>
@@ -9,8 +10,9 @@
 static const int kRelayMaxPeers = 32;
 static const int kRelayIdLen = 16;
 
-// Starts the network thread for "host:port". Safe to call once; later calls are ignored.
-void Relay_Start(const char* hostPort);
+// Starts the network thread for "host:port", sending with `codec` (0 or 1). Safe to call once;
+// later calls are ignored.
+void Relay_Start(const char* hostPort, int codec);
 bool Relay_Enabled();
 
 // Game state, forwarded from the SDK calls the game makes. The token is the Director's GME
@@ -31,7 +33,7 @@ void Relay_SendFrame(const short* pcm, int bytes, int channels);
 int Relay_GetPeers(char ids[kRelayMaxPeers][kRelayIdLen], uint32_t* version);
 bool Relay_IsPeer(const char* id);
 
-// Next jitter-buffered frame for `id`, upsampled to 48 kHz with `channels` channels into
+// Next jitter-buffered frame for `id` (decoded, 48 kHz), copied to `channels` channels into
 // `out` (`bytes` long). Fills silence when nothing is buffered. Returns the frame's level
 // (0-100, held) for GetAudioRecvStreamLevel.
 int Relay_PopFrame(const char* id, short* out, int bytes, int channels);

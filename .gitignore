@@ -2,3 +2,6 @@ proxy/out/
 __pycache__/
 *.pcm
 *.log
+proxy/third_party/opus/
+proxy/third_party/opus-*/
+proxy/third_party/*.tar.gz

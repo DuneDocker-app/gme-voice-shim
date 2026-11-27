@@ -216,7 +216,7 @@ void Ov_Init(const wchar_t* dllDir) {
     }
     if (g_relayOn) {
         GmeProxy_Logf("# [override] relay=%s\r\n", g_cfg.relay);
-        Relay_Start(g_cfg.relay);
+        Relay_Start(g_cfg.relay, (int)GetPrivateProfileIntW(L"overrides", L"relay_codec", 1, ini));
         g_relayOn = Relay_Enabled();  // off if the crypto self-test failed
     }
     if (g_cfg.speakerCount > 0)

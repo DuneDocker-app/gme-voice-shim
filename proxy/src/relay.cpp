@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <opus/opus.h>
+
 #include "gmecall.h"
 #include "relay.h"
 
@@ -27,8 +29,10 @@ const int kHelloLen = 96, kChallengeLen = 61, kHeaderLen = 21, kTagLen = 16;
 const unsigned char tHello = 0x10, tChallenge = 0x11, tSealed = 0x20;
 const unsigned char mAuth = 0x30, mState = 0x31, mAudio = 0x32, mBye = 0x33;
 const unsigned char mWelcome = 0x50, mReject = 0x51, mPeers = 0x52, mAudioFwd = 0x53;
-const int kPcmSamples = 320;  // 20 ms at 16 kHz
+const int kPcmSamples = 320;  // codec 0: 20 ms at 16 kHz
+const int kFrame = 960;       // 20 ms at 48 kHz: what the jitter buffer holds and Opus codes
 const int kJitterFrames = 12, kJitterStart = 3;
+const int kOpusBitrate = 24000;
 
 // ---- small helpers -------------------------------------------------------------------------
 
@@ -204,11 +208,13 @@ uint32_t g_peersVersion;
 
 struct Speaker {
     char id[kRelayIdLen];
-    short frames[kJitterFrames][kPcmSamples];
+    short frames[kJitterFrames][kFrame];  // decoded, 48 kHz mono
     int head, count;
-    bool playing;
+    bool playing, haveSeq;
+    uint32_t lastSeq;
     LONG level;
     ULONGLONG lastPushMs;
+    OpusDecoder* dec;
 };
 Speaker g_spk[kRelayMaxPeers];
 
@@ -218,7 +224,9 @@ bool g_sealed, g_authed;
 uint64_t g_session, g_sendSeq;
 Gcm g_c2s, g_s2c;
 uint32_t g_frameSeq;
-LONG g_framesSent, g_framesRecv;
+LONG g_framesSent, g_framesRecv, g_framesConcealed;
+int g_codec = 1;  // what we send: 0 = 16 kHz PCM (debug), 1 = Opus
+OpusEncoder* g_enc;
 
 Speaker* FindSpeaker(const char* id, bool create) {
     Speaker* freeSlot = NULL;
@@ -230,9 +238,21 @@ Speaker* FindSpeaker(const char* id, bool create) {
     }
     if (!create) return NULL;
     Speaker* s = freeSlot ? freeSlot : oldest;
+    if (s->dec) opus_decoder_destroy(s->dec);
     memset(s, 0, sizeof *s);
     strncpy_s(s->id, id, _TRUNCATE);
     return s;
+}
+
+// Append one decoded 48 kHz frame; a full buffer drops its oldest frame. Caller holds g_lock.
+void PushFrame(Speaker* s, const short* frame) {
+    if (s->count == kJitterFrames) {
+        s->head = (s->head + 1) % kJitterFrames;
+        s->count--;
+    }
+    memcpy(s->frames[(s->head + s->count) % kJitterFrames], frame, kFrame * sizeof(short));
+    s->count++;
+    s->lastPushMs = GetTickCount64();
 }
 
 // Seal and send one inner message. Caller holds g_lock (exclusive).
@@ -314,19 +334,46 @@ void HandleInner(const unsigned char* m, int n) {
         if (len >= kRelayIdLen || 2 + len + 5 > n) return;
         char id[kRelayIdLen] = {};
         memcpy(id, m + 2, len);
-        const unsigned char* p = m + 2 + len + 4;  // skip frameSeq
+        uint32_t seq = (uint32_t)m[2 + len] << 24 | (uint32_t)m[3 + len] << 16 | (uint32_t)m[4 + len] << 8 |
+                       m[5 + len];
+        const unsigned char* p = m + 2 + len + 4;
         int codec = *p++;
         int payload = (int)(m + n - p);
-        if (codec != 0 || payload != kPcmSamples * 2) return;
+        if (payload <= 0 || (codec == 0 && payload != kPcmSamples * 2) || codec > 1) return;
+        short frame[kFrame];
         AcquireSRWLockExclusive(&g_lock);
         Speaker* s = FindSpeaker(id, true);
-        if (s->count == kJitterFrames) {  // full: drop the oldest
-            s->head = (s->head + 1) % kJitterFrames;
-            s->count--;
+        if (s->haveSeq && seq <= s->lastSeq && s->lastSeq - seq < 1000) {  // late or duplicate
+            ReleaseSRWLockExclusive(&g_lock);
+            break;
         }
-        memcpy(s->frames[(s->head + s->count) % kJitterFrames], p, kPcmSamples * 2);
-        s->count++;
-        s->lastPushMs = GetTickCount64();
+        uint32_t gap = s->haveSeq ? seq - s->lastSeq - 1 : 0;
+        s->haveSeq = true;
+        s->lastSeq = seq;
+        if (codec == 1) {
+            int err = 0;
+            if (!s->dec) s->dec = opus_decoder_create(48000, 1, &err);
+            if (s->dec) {
+                // Up to 3 lost frames: Opus conceals them (the first from this packet's FEC data).
+                for (uint32_t k = 0; k < gap && k < 3; k++) {
+                    int fec = k + 1 == gap ? 1 : 0;
+                    if (opus_decode(s->dec, fec ? p : NULL, fec ? payload : 0, frame, kFrame, fec) == kFrame) {
+                        PushFrame(s, frame);
+                        InterlockedIncrement(&g_framesConcealed);
+                    }
+                }
+                if (opus_decode(s->dec, p, payload, frame, kFrame, 0) == kFrame) PushFrame(s, frame);
+            }
+        } else {
+            // 16 kHz -> 48 kHz: linear interpolation.
+            const short* pcm = (const short*)p;
+            for (int f = 0; f < kFrame; f++) {
+                int i = f / 3, k = f % 3;
+                int a = pcm[i], b = pcm[i + 1 < kPcmSamples ? i + 1 : kPcmSamples - 1];
+                frame[f] = (short)(a + (b - a) * k / 3);
+            }
+            PushFrame(s, frame);
+        }
         ReleaseSRWLockExclusive(&g_lock);
         InterlockedIncrement(&g_framesRecv);
         break;
@@ -476,8 +523,9 @@ DWORD WINAPI NetThread(void*) {
         }
         if (now - lastStats >= 60000) {
             lastStats = now;
-            GmeProxy_Logf("# [relay] last minute: sent %ld frames, received %ld frames\r\n",
-                          InterlockedExchange(&g_framesSent, 0), InterlockedExchange(&g_framesRecv, 0));
+            GmeProxy_Logf("# [relay] last minute: sent %ld frames, received %ld frames, concealed %ld\r\n",
+                          InterlockedExchange(&g_framesSent, 0), InterlockedExchange(&g_framesRecv, 0),
+                          InterlockedExchange(&g_framesConcealed, 0));
         }
     }
 }
@@ -531,16 +579,32 @@ bool Relay_SelfTest() {
     return false;
 }
 
-void Relay_Start(const char* hostPort) {
+void Relay_Start(const char* hostPort, int codec) {
     AcquireSRWLockExclusive(&g_lock);
     bool start = !g_started && hostPort && hostPort[0];
     if (start) {
         g_started = true;
         strncpy_s(g_hostPort, hostPort, _TRUNCATE);
+        g_codec = codec == 0 ? 0 : 1;
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (!start) return;
-    if (!Relay_SelfTest()) {
+    bool ok = Relay_SelfTest();
+    if (ok && g_codec == 1) {
+        // Voice, 48 kHz mono, 24 kbit/s, with in-band FEC so a single lost packet can be rebuilt.
+        int err = 0;
+        g_enc = opus_encoder_create(48000, 1, OPUS_APPLICATION_VOIP, &err);
+        ok = g_enc != NULL;
+        if (ok) {
+            opus_encoder_ctl(g_enc, OPUS_SET_BITRATE(kOpusBitrate));
+            opus_encoder_ctl(g_enc, OPUS_SET_INBAND_FEC(1));
+            opus_encoder_ctl(g_enc, OPUS_SET_PACKET_LOSS_PERC(5));
+            opus_encoder_ctl(g_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+        }
+        GmeProxy_Logf("# [relay] opus %s (%s, %d bit/s)\r\n", ok ? "ready" : "encoder failed", opus_get_version_string(),
+                      kOpusBitrate);
+    }
+    if (!ok) {
         AcquireSRWLockExclusive(&g_lock);
         g_started = false;
         ReleaseSRWLockExclusive(&g_lock);
@@ -607,23 +671,37 @@ void Relay_SetTeam(int mode, int id) {
 void Relay_SendFrame(const short* pcm, int bytes, int channels) {
     if (channels < 1) channels = 1;
     int frames = bytes / 2 / channels;
-    if (frames < kPcmSamples * 3) return;  // expect 960 frames (20 ms at 48 kHz)
-    unsigned char m[6 + kPcmSamples * 2];
-    m[0] = mAudio;
-    // 48 kHz -> 16 kHz mono: average each group of 3 frames across all channels.
-    for (int i = 0; i < kPcmSamples; i++) {
+    if (frames < kFrame) return;  // expect 960 frames (20 ms at 48 kHz)
+    // Downmix to 48 kHz mono.
+    short mono[kFrame];
+    for (int f = 0; f < kFrame; f++) {
         int acc = 0;
-        for (int f = 0; f < 3; f++)
-            for (int ch = 0; ch < channels; ch++) acc += pcm[(3 * i + f) * channels + ch];
-        short v = (short)(acc / (3 * channels));
-        m[6 + 2 * i] = (unsigned char)v;  // little-endian samples
-        m[7 + 2 * i] = (unsigned char)((unsigned short)v >> 8);
+        for (int ch = 0; ch < channels; ch++) acc += pcm[f * channels + ch];
+        mono[f] = (short)(acc / channels);
     }
-    m[5] = 0;  // codec 0: 16 kHz mono PCM
+    unsigned char m[6 + 1200];
+    m[0] = mAudio;
+    int payload = 0;
     AcquireSRWLockExclusive(&g_lock);
-    if (g_authed) {
+    if (!g_authed) {
+        ReleaseSRWLockExclusive(&g_lock);
+        return;
+    }
+    if (g_codec == 1 && g_enc) {
+        m[5] = 1;
+        payload = opus_encode(g_enc, mono, kFrame, m + 6, 1200);
+    } else {
+        m[5] = 0;  // 16 kHz mono PCM: average each group of 3 samples
+        for (int i = 0; i < kPcmSamples; i++) {
+            short v = (short)((mono[3 * i] + mono[3 * i + 1] + mono[3 * i + 2]) / 3);
+            m[6 + 2 * i] = (unsigned char)v;  // little-endian samples
+            m[7 + 2 * i] = (unsigned char)((unsigned short)v >> 8);
+        }
+        payload = kPcmSamples * 2;
+    }
+    if (payload > 0) {
         PutU32(m + 1, ++g_frameSeq);
-        SendSealedLocked(m, sizeof m);
+        SendSealedLocked(m, (ULONG)(6 + payload));
         InterlockedIncrement(&g_framesSent);
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -649,7 +727,7 @@ bool Relay_IsPeer(const char* id) {
 int Relay_PopFrame(const char* id, short* out, int bytes, int channels) {
     memset(out, 0, (size_t)bytes);
     if (channels < 1) channels = 1;
-    short frame[kPcmSamples];
+    short frame[kFrame];
     bool have = false;
     AcquireSRWLockExclusive(&g_lock);
     Speaker* s = FindSpeaker(id, false);
@@ -666,7 +744,7 @@ int Relay_PopFrame(const char* id, short* out, int bytes, int channels) {
     }
     int level = 0;
     if (have) {
-        int raw = LevelOfRms(Rms16(frame, kPcmSamples));
+        int raw = LevelOfRms(Rms16(frame, kFrame));
         LONG held = s->level - 3;
         s->level = raw > held ? raw : (held > 0 ? held : 0);
         level = s->level;
@@ -676,15 +754,10 @@ int Relay_PopFrame(const char* id, short* out, int bytes, int channels) {
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (!have) return level;
-    // 16 kHz -> 48 kHz: linear interpolation, the same value on every channel.
+    // The same 48 kHz mono sample on every channel.
     int frames = bytes / 2 / channels;
-    for (int f = 0; f < frames; f++) {
-        int i = f / 3, k = f % 3;
-        int a = frame[i < kPcmSamples ? i : kPcmSamples - 1];
-        int b = frame[i + 1 < kPcmSamples ? i + 1 : kPcmSamples - 1];
-        short v = (short)(a + (b - a) * k / 3);
-        for (int ch = 0; ch < channels; ch++) out[f * channels + ch] = v;
-    }
+    for (int f = 0; f < frames && f < kFrame; f++)
+        for (int ch = 0; ch < channels; ch++) out[f * channels + ch] = frame[f];
     return level;
 }
 

@@ -31,9 +31,11 @@ r9, xmm0-3) and the first four stack slots, plus the return value.
 - The log goes to `%LOCALAPPDATA%\GmeProxy\gmeproxy-<time>-<pid>.log`, or to
   `GMEPROXY_LOGDIR` if that's set.
 
-Build and test (VS 2022 with the C++ x64 tools):
+Build and test (VS 2022 with the C++ x64 tools). The first time, fetch and build libopus 1.5.2
+(pinned SHA256, static /MT library, gitignored):
 
 ```powershell
+proxy\third_party\get-opus.ps1
 proxy\build.cmd
 ```
 
@@ -107,15 +109,18 @@ looping audio back:
   the shared secret byte-reversed, which a startup self-test against RFC 7748 checks), then
   HKDF-SHA256 and AES-128-GCM. The token only travels inside that channel.
 - While push-to-talk is held and the gate is open, each 20 ms frame from the shim's own WASAPI mic
-  capture (after AGC) goes out as 16 kHz mono PCM. If that capture isn't running, nothing is sent:
-  the send delegate's frames are the Wwise mix with game audio (`relay_test_mix=1` lifts this for
-  the smoke tests only). The relay's in-range speakers are announced as category 102 (and a 103 when one leaves),
-  and each bound receiver gets that speaker's audio through a 3-frame jitter buffer, upsampled to
-  48 kHz. `GetAudioRecvStreamLevel(id)` reports that speaker's level.
+  capture (after AGC) goes out as Opus (48 kHz mono, 24 kbit/s, in-band FEC); `relay_codec=0` sends
+  16 kHz mono PCM instead, for debugging. If that capture isn't running, nothing is sent: the send
+  delegate's frames are the Wwise mix with game audio (`relay_test_mix=1` lifts this for the smoke
+  tests only).
+- The relay's in-range speakers are announced as category 102 (and a 103 when one leaves). Each
+  speaker gets its own Opus decoder; up to 3 lost frames are concealed (the last from the next
+  packet's FEC). Each bound receiver gets that speaker's decoded audio through a 3-frame jitter
+  buffer, and `GetAudioRecvStreamLevel(id)` reports its level.
 - Log lines start with `# [relay]`.
 
-`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe>` runs a local relay and two proxy instances that
-must hear each other; the `relaynomix` smoke mode checks that nothing is sent without the mic
+`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe> [-Codec 0|1]` runs a local relay and two proxy
+instances that must hear each other's test tone; the `relaynomix` smoke mode checks that nothing is sent without the mic
 capture. Install with
 `install-proxy.ps1 -Overrides fake_join -Relay voice.example.com:19790`.
 
