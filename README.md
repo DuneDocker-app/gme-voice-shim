@@ -1,173 +1,150 @@
+<div align="center">
+
 # gme-voice-shim
 
-Research toward in-game proximity voice for self-hosted Dune: Awakening servers. The plan
-is to replace the client's Tencent `gmesdk.dll` with a shim that talks to a self-hosted
-voice relay. Findings, decoded interfaces and what's left are in the accompanying hand-off
-document, "Dune GME Voice: Shim Hand-off".
+**In-game proximity voice for self-hosted Dune: Awakening servers**
 
-## Phase 1: logging proxy (`proxy/`)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D4) ![Language](https://img.shields.io/badge/C%2B%2B-MSVC%202022-00599C) ![Codec](https://img.shields.io/badge/Codec-Opus%201.5.2-blue) ![Encryption](https://img.shields.io/badge/Encryption-X25519%20%2B%20AES--GCM-blue) ![BattlEye](https://img.shields.io/badge/BattlEye-Off%20required-red) ![Status](https://img.shields.io/badge/Status-Experimental-orange) [![DuneDocker.app](https://img.shields.io/badge/Website-DuneDocker.app-f47fff)](https://dunedocker.app/)
 
-A drop-in `gmesdk.dll` that logs every call `TencentGME.dll` makes, then forwards it
-unchanged to the original (renamed `gmesdk_real.dll`). We don't know the `GMESDK_*`
-prototypes, so each export is an assembly stub (generated from
-`proxy/exports/<version>.txt`) that records the raw x64 argument registers (rcx, rdx, r8,
-r9, xmm0-3) and the first four stack slots, plus the return value.
+</div>
 
-- Registers a function doesn't use still show up, holding leftovers from earlier calls.
-  Read the arguments across many calls: the real ones change from call to call.
-- Values are shown as an integer, `str"..."`, `code(module+off)` (a callback),
-  `obj(vtbl=module+off)` (a C++ object), or `ptr[hex]` (the first 24 bytes).
-- Data pointers passed to `SetAuthKey`, `GenAuthBuffer` and `SetAppCustomData` are never
-  read (`ptr<redacted>`). Integers and code pointers are still shown.
-- After each call, pointer arguments whose contents changed are logged as `out.<reg>=`.
-  Hex dumps follow pointer fields that point at strings (`+off->str"..."`).
-- Each function logs its first 20 calls. After that it logs a call only when its register
-  arguments, return value or out-params change: out-param changes always log, other changes
-  log at most once per 50 ms. It also samples one call in 5000. A summary of call counts
-  is written every 60 s.
-- Objects passed to `RegisterAudioDelegate` are swapped for a wrapper whose 8 virtual slots
-  log as `DelegateN.slotM` and forward to the original object. `# DelegateN wraps ...`
-  lists the original slot targets. Turn this off with `GMEPROXY_WRAP_DELEGATES=0`.
-- The log goes to `%LOCALAPPDATA%\GmeProxy\gmeproxy-<time>-<pid>.log`, or to
-  `GMEPROXY_LOGDIR` if that's set.
+A drop-in replacement for the game client's Tencent `gmesdk.dll`. It forwards every call to the
+original (renamed `gmesdk_real.dll`) and adds what a self-hosted server is missing: it captures
+your microphone, sends it to the [dune-voice-relay](https://github.com/DuneDocker-app/dune-voice-relay)
+on your server, and feeds other players' voices back into Dune's own voice path, so you hear
+them from their characters with the in-game talking icons.
 
-Build and test (VS 2022 with the C++ x64 tools). The first time, fetch and build libopus 1.5.2
-(pinned SHA256, static /MT library, gitignored):
+> [!WARNING]
+> This modifies the game client. Use it only with BattlEye off (`-nobattleye`) on self-hosted
+> servers. A modified client file on an official server risks a ban.
+
+## Install (players)
+
+1. Close the game and run:
+   ```powershell
+   scripts\install-proxy.ps1 -Overrides fake_join -Relay auto
+   ```
+   It refuses while the game or BattlEye is running, or if your `gmesdk.dll` isn't the build the
+   proxy was made for.
+2. Launch with `-nobattleye`, join the server, and hold **V** to talk near other players.
+3. To undo, close the game and run `scripts\restore-proxy.ps1`. It restores the original and
+   checks its hash. If in doubt, use Steam's *Verify integrity of game files*.
+
+The server owner must turn on the relay (`dune voice-relay enable`) and forward UDP 19790.
+
+## How it works
+
+| Piece | What it does |
+|---|---|
+| **Mic capture** | Records your mic directly through WASAPI (the device the game selected), with AGC and an adaptive noise gate. Game music and NPCs are never sent. |
+| **Push-to-talk** | Sends only while V is held (`RefEnableSendStream`) and the gate is open. |
+| **Relay link** | Finds the relay at the game server's address, logs in with the Director's voice token over an X25519 + AES-128-GCM channel, and pins the relay's identity. |
+| **Audio** | 20 ms Opus frames (48 kHz mono, 24 kbit/s, in-band FEC); per-speaker decoders with loss concealment and a 3-frame jitter buffer. |
+| **Game side** | Announces in-range speakers to the game, which binds each one to that player's character and plays their audio through Wwise. |
+
+## Configuration (`gmeshim.ini`)
+
+`install-proxy.ps1` writes this file next to the proxy. Everything is off unless enabled under
+`[overrides]`.
+
+### Relay
+
+| Setting | Meaning |
+|---|---|
+| `fake_join=1` | Required. Tells the game it joined the voice room |
+| `relay=auto` | Use the game server's address (its RabbitMQ connection, TCP 31982) on port 19790 |
+| `relay=auto:PORT` / `relay=HOST:PORT` | Another port, or an explicit address |
+| `relay_pin=FINGERPRINT` | Lock to this relay from the first connection (`install-proxy.ps1 -RelayPin`) |
+| `relay_auto_port` | RabbitMQ port used to find the server (default 31982) |
+| `relay_codec=0` | Send 16 kHz PCM instead of Opus, for debugging |
+
+Without `relay_pin`, the first identity seen for an address is remembered in
+`%LOCALAPPDATA%\GmeProxy\relay-pins.ini`; a different one later is refused with
+`relay identity changed for <address>`.
+
+### Audio
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `level_gate_db` | `-50` | Absolute floor for the speech gate (also needs 6 dB over the noise floor) |
+| `recv_gate` | `1` | `0` passes received hiss through the gate |
+| `agc` / `agc_target_rms` / `agc_max_gain` | `1` / `4000` / `16` | Mic automatic gain control |
+| `mic_capture` | `1` | Capture the mic directly; `0` sends nothing |
+
+### Testing without a relay
+
+| Setting | Meaning |
+|---|---|
+| `replay=1` | Record while V is held and play it back once from a fake speaker |
+| `loopback=1` | Play your mic back 1 s late |
+| `tone=1` | 440 Hz beep, 1 s in every 5 |
+| `speaker_tone=1` | Deliver the beep or loopback as a remote speaker |
+| `fake_speakers=10001-10020` | Announce these voice IDs as speakers (`install-proxy.ps1 -Speakers`) |
+| `send_vtbl` / `recv_vtbl` | Override automatic send/receive delegate detection |
+
+Voice IDs are `10000 + player_state_id` from the game database's `dune.player_state`.
+
+## Building
+
+Needs Visual Studio 2022 with the C++ x64 tools. The first time, fetch and build libopus
+(pinned SHA256, static `/MT`, gitignored):
 
 ```powershell
 proxy\third_party\get-opus.ps1
 proxy\build.cmd
 ```
 
-`proxy\out\bin\smoke.exe fake <dir>` checks forwarding against `tests\fake_real.cpp`:
-stack and variadic arguments, float returns, delegate wrapping (correct `this`, stack
-arguments), out-param capture, change-based logging and redaction.
-`tools\vtables.py <dll> <rva>...` prints a vtable's slots and RTTI name, when the binary
-has RTTI.
-`smoke.exe real <dir>` checks that the game's DLL loads behind the proxy and all 105
-exports resolve. Each `<dir>` must hold the proxy as `gmesdk.dll` and the target as
-`gmesdk_real.dll`.
+The output is `proxy\out\bin\gmesdk.dll`.
 
-## Phase 2a overrides (`gmeshim.ini`)
+### Tests
 
-The proxy can change what the game sees, for experiments. Each override is off unless
-`gmeshim.ini` beside the proxy enables it under `[overrides]`:
+| Command | Checks |
+|---|---|
+| `smoke.exe fake <dir>` | Forwarding against `tests\fake_real.cpp`: stack and variadic args, float returns, delegate wrapping, out-params, logging and redaction |
+| `smoke.exe tone\|loopback\|speaker\|speakers\|agc\|replay\|mic <dir>` | Each override against the fake DLL |
+| `smoke.exe relaynomix <dir>` | Nothing is sent without mic capture |
+| `smoke.exe real <dir>` | The game's DLL loads behind the proxy and all 105 exports resolve |
+| `tests\relay_e2e.ps1 -RelayExe <exe> [-Codec 0\|1] [-Auto] [-PinMismatch]` | A local relay and two proxies hear each other's tone and pin the relay |
 
-- `fake_join=1`: after Funcom's SDK reports `room entering`, its next room or error message
-  becomes `room entered: appid=...,openid=...,roomID=...` (code `entered_code`, default 2,
-  category 101). Later room and error messages are hidden. `GetRoomState()` returns
-  `room_state` (default 2).
-- `tone=1`: the receive delegate's slot4 buffer gets a 440 Hz beep at -20 dBFS, 1 s in
-  every 5.
-- `loopback=1`: each send-delegate slot6 frame is played back through slot4 50 frames (1 s)
-  later. It takes precedence over `tone`.
-- `speaker_tone=1`: deliver the beep (or the loopback audio, with `loopback=1`) as a remote
-  speaker instead. `ReceivePlugin_GetReceiveOpenIDWithGameObjectID` answers `fake_openid`
-  (default `99999`) for every receive source. On each receive frame the receive object's own
-  slot3 `OnReceiving(openID, pcm, bytes, rate)` is called with that ID, which is the path
-  real remote voice takes. slot4's buffer is left alone.
-- `fake_speakers=10001-10020` (or a comma list; needs `fake_join`): announce those OpenIDs as
-  category 102 messages, one per idle `GetMessage` poll, each every `speaker_interval_ms`
-  (default 2000). The game ignores its own ID, creates a speaker record for the others, and
-  binds each to that player's character with `SetReceiveOpenIDWithGameObjectID`. Every bound
-  receive object's slot3 `OnReceiving` then gets that ID and audio: your own mic 1 s late with
-  `loopback=1`, otherwise the beep. OpenIDs are `10000` + the player's index on the server.
-  Install with `install-proxy.ps1 -Overrides fake_join,loopback -Speakers 10001-10020`.
-  OpenIDs are `10000 + player_state_id` (the game DB's `dune.player_state`).
-- With `fake_join`, `GetAudioSendStreamLevel` returns the mic level (it drives the talk icon), and
-  `GetAudioRecvStreamLevel(fake id)` returns the level of the audio fed to that speaker. Both use an
-  adaptive gate: speech is at least 6 dB over the tracked mic noise floor and above `level_gate_db`
-  (default -50), held 200 ms after the last speech frame. `recv_gate=0` feeds the hiss through as well.
-- `send_vtbl` / `recv_vtbl` (for example `TencentGME.dll+0x31dc0`) override the automatic
-  send/receive detection, which picks the delegate whose slot6 or slot4 isn't a
-  `return 0` stub.
+Each `<dir>` holds the proxy as `gmesdk.dll` and the target as `gmesdk_real.dll`.
 
-The log marks override activity with `# [override]` lines. Install with overrides:
+### After a game patch
 
-```powershell
-scripts\install-proxy.ps1 -Overrides fake_join,tone
-```
-
-`restore-proxy.ps1` removes `gmeshim.ini` as well. `smoke.exe tone|loopback|speaker|speakers <dir>`
-test the overrides against the fake DLL.
-
-To see what reaches Wwise, create `%USERPROFILE%\Desktop\TRAE_DBG_DUMP\` containing an empty
-`WWISE_RECEIVE_DUMP_PCM.config` **before** launching. TencentGME's receive source then writes
-`Dump_Receive_GME-*.pcm` (pushed in) and `Dump_Receive_Wwise-*.pcm` (pulled by Wwise),
-48 kHz stereo 16-bit, flushed when the game exits. `tools\pcmstat.py <file>` prints the
-level and pitch per second.
-
-## Voice relay client (`relay=`)
-
-`relay=auto` (with `fake_join=1`) connects to the self-hosted voice relay
-(`runtime/voice-relay` in the selfhost-docker repo; its `protocol.go` is the wire spec) instead of
-looping audio back:
-
-- **Finding the relay.** `auto` uses the server the game is logged into: the address of the game's
-  TCP connection to the battlegroup RabbitMQ (port 31982, or `relay_auto_port`), with relay port
-  19790. `auto:<port>` changes the relay port; `relay=host:port` sets both. The proxy rechecks the
-  connection every 10 s and reconnects when the game moves to another server. Before the handshake
-  it sends the relay's PING and logs `no voice relay answering at ...` if nothing replies. After the
-  first round it retries every 10 s from a new socket (new local port), so a router mapping left
-  over from a broken port forward can't keep the client stuck.
-- The game's `SetUserID`, `SetRoomID` and `SetAuthKey` (the Director's GME token, kept in memory
-  only and never logged), `SetSelfPosition` and the range/team calls go to the relay. An empty or
-  short token (the game sends one while quitting) is ignored instead of logging out.
-- The session uses protocol version 2. The first HELLO gets a RETRY with an address cookie, and the
-  HELLO that carries it gets the CHALLENGE. The keys come from two X25519 agreements: with the
-  relay's ephemeral key and with its long-term identity key (BCrypt curve25519; the scalar must be
-  clamped, and BCrypt returns the shared secret byte-reversed, which a startup self-test against
-  RFC 7748 checks). They go through HKDF-SHA256 to AES-128-GCM. The token only travels inside that
-  channel. A version-1 relay doesn't answer.
-- **Relay identity pinning.** The first identity key seen for a relay address is stored in
-  `%LOCALAPPDATA%\GmeProxy\relay-pins.ini` (or `GMEPROXY_PINFILE`). A different key later is refused
-  with `relay identity changed for <address>`. `relay_pin=<fingerprint>` (from
-  `dune voice-relay status`; `install-proxy.ps1 -RelayPin`) pins it up front instead.
-- A REJECT is logged with its reason. "This voice ID is connected from another address" clears
-  once the old session has been silent for 3 s.
-- While push-to-talk is held and the gate is open, each 20 ms frame from the shim's own WASAPI mic
-  capture (after AGC) goes out as Opus (48 kHz mono, 24 kbit/s, in-band FEC); `relay_codec=0` sends
-  16 kHz mono PCM instead, for debugging. If that capture isn't running, nothing is sent: the send
-  delegate's frames are the Wwise mix with game audio (`relay_test_mix=1` lifts this for the smoke
-  tests only).
-- The relay's in-range speakers are announced as category 102 (and a 103 when one leaves). Each
-  speaker gets its own Opus decoder; up to 3 lost frames are concealed (the last from the next
-  packet's FEC). Each bound receiver gets that speaker's decoded audio through a 3-frame jitter
-  buffer, and `GetAudioRecvStreamLevel(id)` reports its level.
-- Log lines start with `# [relay]`.
-
-`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe> [-Codec 0|1] [-Auto] [-PinMismatch]` runs a local
-relay and two proxy instances that must hear each other's test tone and pin the relay's identity
-(`-Auto` gives them no address, only a stand-in RabbitMQ connection; `-PinMismatch` pre-pins another
-key, and both must refuse). The `relaynomix` smoke mode checks that nothing is sent without the mic
-capture. Install with `install-proxy.ps1 -Overrides fake_join -Relay auto`.
-
-Remote players reach the relay at the host's public address, so the host forwards UDP 19790 to the
-relay machine, like the game's own UDP ports.
-
-## Running it in the game (test PC only)
-
-Only use this with BattlEye off and on a test server. A modified client file on an official
-server risks a ban.
-
-1. Close the game. Run `scripts\install-proxy.ps1`. It refuses if the game or BattlEye is
-   running, or if the game's `gmesdk.dll` isn't the build the proxy was generated for.
-2. Launch with `-nobattleye` and join the test server. Stay near another player if you can,
-   and try party and guild chat.
-3. Quit, then run `scripts\restore-proxy.ps1`. It restores the original and checks its hash.
-   If in doubt, use Steam's "Verify integrity of game files".
-
-After a game patch, regenerate the export list, rebuild, and pass the new hash to
-`install-proxy.ps1 -ExpectedSha256`:
+Regenerate the export list, rebuild, and pass the new hash to `install-proxy.ps1 -ExpectedSha256`:
 
 ```powershell
 python -I tools\peinfo.py exports <game gmesdk.dll> > proxy\exports\<version>.txt
 ```
 
+## Logging and research tools
+
+Every `GMESDK_*` call is logged to `%LOCALAPPDATA%\GmeProxy\gmeproxy-<time>-<pid>.log`
+(or `GMEPROXY_LOGDIR`). The prototypes aren't known, so each export is a generated assembly stub
+that records the raw x64 argument registers, four stack slots and the return value.
+
+- Values print as integers, `str"..."`, `code(module+off)`, `obj(vtbl=module+off)` or `ptr[hex]`.
+  Changed out-params log as `out.<reg>=`.
+- Auth data is never read or logged (`ptr<redacted>`), and keys in messages are blanked.
+- Each function logs its first 20 calls, then only changes (out-params always, others at most
+  every 50 ms), plus one sample in 5000 and a call-count summary every 60 s.
+- `RegisterAudioDelegate` objects are wrapped so their virtual slots log as `DelegateN.slotM`
+  (`GMEPROXY_WRAP_DELEGATES=0` turns this off).
+- Override and relay activity log as `# [override]` and `# [relay]`.
+
+| Tool | Use |
+|---|---|
+| `tools\peinfo.py` | Export list of a DLL |
+| `tools\vtables.py <dll> <rva>...` | A vtable's slots and RTTI name |
+| `tools\disasm.py`, `xref.py`, `pestrings.py` | Disassembly, cross-references, strings |
+| `tools\pcmstat.py <file>` | Level and pitch per second of a PCM dump |
+
+To dump what reaches Wwise, create `%USERPROFILE%\Desktop\TRAE_DBG_DUMP\WWISE_RECEIVE_DUMP_PCM.config`
+(empty) **before** launching. The game then writes `Dump_Receive_*.pcm` (48 kHz stereo 16-bit)
+on exit.
+
 ## Credits
 
-- **Red-Blink** (maintainer of dune-awakening-selfhost-docker): the original Dune-GME-VOIP
-  hand-off, which established that the client's GME AppID is fixed in `Audio.pak` and started this
-  investigation.
-- **Kenny**: in-game testing as the second player. The two-client runs on 2026-11-27 were the first
-  to play audio from another player's character through Dune's own voice path.
+- **Red-Blink**, maintainer of Dune Docker, for the original GME voice hand-off, which found that
+  the client's AppID is fixed in `Audio.pak` and started this work.
+- **Kenny**, for in-game testing as the second player. The two-client runs on 2026-11-27 were the
+  first to play another player's voice from their character through Dune's own voice path.
