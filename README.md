@@ -1,6 +1,6 @@
 <div align="center">
 
-# gme-voice-shim
+# GME Voice Shim
 
 **In-game proximity voice for self-hosted Dune: Awakening servers**
 
