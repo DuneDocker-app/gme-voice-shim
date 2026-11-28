@@ -25,5 +25,7 @@ link /nologo /DLL /GUARD:CF /DYNAMICBASE /HIGHENTROPYVA /DEF:out\gen\exports.def
 
 cl /nologo /O2 /MT /W4 /LD /Fo:out\obj\ /Fe:out\bin\fake_real.dll tests\fake_real.cpp || exit /b 1
 cl /nologo /O2 /MT /W4 /EHsc /Fo:out\obj\ /Fe:out\bin\smoke.exe tests\smoke.cpp || exit /b 1
+rem Links relay.obj directly; GmeProxy_Logf comes from proxy.obj.
+cl /nologo /O2 /MT /W4 /WX /EHsc /Fo:out\obj\ /Fe:out\bin\hints_test.exe tests\hints_test.cpp out\obj\relay.obj out\obj\proxy.obj out\obj\overrides.obj out\obj\miccap.obj out\obj\thunks.obj third_party\opus\lib\opus.lib kernel32.lib ole32.lib ws2_32.lib bcrypt.lib iphlpapi.lib || exit /b 1
 
 echo Built out\bin\gmesdk.dll

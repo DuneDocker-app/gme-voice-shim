@@ -36,7 +36,10 @@ const unsigned char mWelcome = 0x50, mReject = 0x51, mPeers = 0x52, mAudioFwd = 
 const int kPcmSamples = 320;  // codec 0: 20 ms at 16 kHz
 const int kFrame = 960;       // 20 ms at 48 kHz: what the jitter buffer holds and Opus codes
 const int kJitterFrames = 12, kJitterStart = 3;
-const int kOpusBitrate = 24000;
+const int kOpusBitrate = 24000;  // unless the voice token says otherwise
+// Servers can require at least this version through the token's minimum-version hint.
+// 2 = protocol v2 (Phase A); 3 = reads signed-token hints.
+const int kShimVersion = 3;
 
 // ---- small helpers -------------------------------------------------------------------------
 
@@ -215,8 +218,25 @@ bool Hex(const char* s, unsigned char* out, int n) {
 SRWLOCK g_lock = SRWLOCK_INIT;  // everything below
 bool g_started;
 char g_hostPort[128];
-char g_user[kRelayIdLen], g_room[160], g_token[600];
+char g_user[kRelayIdLen], g_room[160], g_token[1024];
 uint32_t g_identityGen;  // bumped when user/room/token change: triggers a new AUTH
+// After the relay refuses this login (bad, mismatched or expired token), don't log in again
+// until the game hands us a new identity: retrying the same token only earns a login block.
+bool g_hold;
+uint32_t g_holdGen;
+
+// Hints from a signed voice token (TLV, see the relay's token.go). The shim can't check the
+// token's MAC, so these only steer this client; the relay enforces range itself.
+struct TokenHints {
+    char host[64];
+    int port;      // 0 = none
+    int maxRange;  // cm, 0 = none
+    int bitrate;   // 0 = none
+    int enabled;   // -1 = not said
+    int minShim;   // 0 = none
+};
+TokenHints g_hints = {"", 0, 0, 0, -1, 0};
+uint32_t g_hintsGen;
 int g_pos[3], g_range = 10000, g_teamMode, g_teamId;
 uint32_t g_stateGen;
 char g_peers[kRelayMaxPeers][kRelayIdLen];
@@ -318,11 +338,18 @@ void HandleInner(const unsigned char* m, int n) {
         break;
     case mReject: {
         static const char* why[] = {"?", "bad token", "token is for another voice ID or room", "AppID differs",
-                                    "relay full", "not logged in", "this voice ID is connected from another address"};
+                                    "relay full", "not logged in", "this voice ID is connected from another address",
+                                    "voice token expired; change map or relog"};
         int r = n > 1 ? m[1] : 0;
-        GmeProxy_Logf("# [relay] rejected (reason %d: %s)\r\n", r, why[r >= 0 && r < 7 ? r : 0]);
+        bool hold = r == 1 || r == 2 || r == 3 || r == 7;
+        GmeProxy_Logf("# [relay] rejected (reason %d: %s)%s\r\n", r, why[r >= 0 && r < 8 ? r : 0],
+                      hold ? "; waiting for a new voice token" : "");
         AcquireSRWLockExclusive(&g_lock);
         g_sealed = g_authed = false;
+        if (hold) {
+            g_hold = true;
+            g_holdGen = g_identityGen;
+        }
         ReleaseSRWLockExclusive(&g_lock);
         break;
     }
@@ -495,12 +522,19 @@ DWORD WINAPI NetThread(void*) {
     // "host:port", "auto" or "auto:port".
     char host[128], port[16] = "19790";
     strncpy_s(host, g_hostPort, _TRUNCATE);
+    bool portExplicit = false;
     if (char* colon = strrchr(host, ':')) {
         strncpy_s(port, colon + 1, _TRUNCATE);
         *colon = 0;
+        portExplicit = true;
     }
+    char cfgPort[16];
+    strncpy_s(cfgPort, port, _TRUNCATE);
     bool autoHost = !_stricmp(host, "auto");
     char target[128] = "";  // the address in use
+    char hintHost[64] = "";  // relay=auto with a host hint: use it instead of the game server
+    uint32_t seenHintsGen = 0;
+    bool voiceOff = false;
     BCRYPT_KEY_HANDLE myKey = NULL;
     unsigned char myPub[32], cookie[kCookieLen] = {0};
     bool haveCookie = false;
@@ -514,8 +548,45 @@ DWORD WINAPI NetThread(void*) {
     unsigned char pingNonce[8] = {0};
     for (;;) {
         ULONGLONG now = GetTickCount64();
+        // Hints from the latest voice token. An explicit relay=host:port in gmeshim.ini wins;
+        // relay=auto takes the token's port (unless auto:port) and host (if the server set one).
+        AcquireSRWLockShared(&g_lock);
+        uint32_t hintsGen = g_hintsGen;
+        TokenHints th = g_hints;
+        ReleaseSRWLockShared(&g_lock);
+        if (hintsGen != seenHintsGen) {
+            seenHintsGen = hintsGen;
+            bool off = th.enabled == 0, old = th.minShim > kShimVersion;
+            if (off && !voiceOff) GmeProxy_Logf("# [relay] voice is turned off on this server\r\n");
+            if (old && !voiceOff)
+                GmeProxy_Logf("# [relay] this server needs voice shim version %d or newer; update your kit "
+                              "(this is version %d)\r\n", th.minShim, kShimVersion);
+            if (!off && !old && voiceOff) GmeProxy_Logf("# [relay] voice is on again\r\n");
+            voiceOff = off || old;
+            if (voiceOff) CloseSocket();
+            if (autoHost) {
+                char newPort[16];
+                if (!portExplicit && th.port > 0) sprintf_s(newPort, "%d", th.port);
+                else strncpy_s(newPort, cfgPort, _TRUNCATE);
+                if (strcmp(newPort, port) != 0 || strcmp(th.host, hintHost) != 0) {
+                    strncpy_s(port, newPort, _TRUNCATE);
+                    strncpy_s(hintHost, th.host, _TRUNCATE);
+                    CloseSocket();
+                    target[0] = 0;
+                    if (hintHost[0]) strncpy_s(target, hintHost, _TRUNCATE);
+                    lastFind = 0;
+                    retryAfter = 0;
+                    GmeProxy_Logf("# [relay] voice token: relay %s:%s\r\n", hintHost[0] ? hintHost : "(game server)",
+                                  port);
+                }
+            }
+        }
+        if (voiceOff) {
+            Sleep(100);
+            continue;
+        }
         // relay=auto: find (and keep following) the server the game is connected to.
-        if (autoHost && now - lastFind >= (g_sock == INVALID_SOCKET ? 2000u : 10000u)) {
+        if (autoHost && !hintHost[0] && now - lastFind >= (g_sock == INVALID_SOCKET ? 2000u : 10000u)) {
             lastFind = now;
             char found[64];
             if (FindGameServer(g_autoRmqPort, found, sizeof found)) {
@@ -602,7 +673,7 @@ DWORD WINAPI NetThread(void*) {
             freshSocket = false;
         }
         AcquireSRWLockShared(&g_lock);
-        bool haveIdentity = g_user[0] && g_room[0] && g_token[0];
+        bool haveIdentity = g_user[0] && g_room[0] && g_token[0] && !(g_hold && g_holdGen == g_identityGen);
         bool sealed = g_sealed, authed = g_authed;
         uint32_t idGen = g_identityGen, stGen = g_stateGen;
         ReleaseSRWLockShared(&g_lock);
@@ -627,13 +698,14 @@ DWORD WINAPI NetThread(void*) {
             }
         }
         if (sealed && authedGen != idGen) {
-            unsigned char m[1000];
+            unsigned char m[1300];
             int off = 0;
             AcquireSRWLockExclusive(&g_lock);
             const char* parts[3] = {g_user, g_room, g_token};
             m[off++] = mAuth;
             for (const char* s : parts) {
                 size_t len = strlen(s);
+                if (off + 2 + len > sizeof m) len = 0;  // can't happen with the field sizes above
                 PutU16(m + off, (unsigned)len);
                 memcpy(m + off + 2, s, len);
                 off += 2 + (int)len;
@@ -647,7 +719,8 @@ DWORD WINAPI NetThread(void*) {
             unsigned char m[25];
             m[0] = mState;
             AcquireSRWLockExclusive(&g_lock);
-            int v[6] = {g_pos[0], g_pos[1], g_pos[2], g_range, g_teamMode, g_teamId};
+            int range = g_hints.maxRange > 0 && g_range > g_hints.maxRange ? g_hints.maxRange : g_range;
+            int v[6] = {g_pos[0], g_pos[1], g_pos[2], range, g_teamMode, g_teamId};
             for (int i = 0; i < 6; i++) PutU32(m + 1 + 4 * i, (uint32_t)v[i]);
             SendSealedLocked(m, sizeof m);
             ReleaseSRWLockExclusive(&g_lock);
@@ -800,6 +873,7 @@ void Relay_Start(const char* hostPort, int codec, int autoRmqPort) {
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (!start) return;
+    GmeProxy_Logf("# [relay] voice shim version %d\r\n", kShimVersion);
     bool ok = Relay_SelfTest();
     if (ok && g_codec == 1) {
         // Voice, 48 kHz mono, 24 kbit/s, with in-band FEC so a single lost packet can be rebuilt.
@@ -850,6 +924,63 @@ static void SetIdentityPart(char* dst, size_t cap, const char* v) {
 void Relay_SetUser(const char* v) { SetIdentityPart(g_user, sizeof g_user, v); }
 void Relay_SetRoom(const char* v) { SetIdentityPart(g_room, sizeof g_room, v); }
 
+// Reads the hint TLV from a signed (v2) voice token:
+//   "DVT2" | u32 issued | u32 expires | u32 appId | nonce[8] | u8 len+openId | u8 len+room |
+//   u16 len+TLV | mac[16]
+// A stock token, or one that doesn't parse, gives no hints (false).
+static bool ParseTokenHints(const char* hex, size_t hexLen, TokenHints* h) {
+    *h = TokenHints{"", 0, 0, 0, -1, 0};
+    unsigned char b[512];
+    size_t n = hexLen / 2;
+    if (hexLen % 2 || n < 44 || n > sizeof b || !Hex(hex, b, (int)n) || memcmp(b, "DVT2", 4) != 0) return false;
+    size_t p = 24;  // past magic, times, appId and nonce
+    for (int i = 0; i < 2; i++) {
+        if (p + 1 > n) return false;
+        p += 1 + b[p];
+    }
+    if (p + 2 > n) return false;
+    size_t tlvLen = (size_t)b[p] << 8 | b[p + 1];
+    p += 2;
+    if (p + tlvLen + 16 != n) return false;
+    size_t end = p + tlvLen;
+    TokenHints t = {"", 0, 0, 0, -1, 0};
+    while (p < end) {
+        if (p + 2 > end || p + 2 + b[p + 1] > end) return false;
+        unsigned tag = b[p], len = b[p + 1];
+        const unsigned char* v = b + p + 2;
+        auto u = [&](unsigned bytes) -> int {
+            uint32_t x = 0;
+            for (unsigned i = 0; i < bytes; i++) x = x << 8 | v[i];
+            return (int)x;
+        };
+        switch (tag) {
+        case 1:
+            if (len > 0 && len < sizeof t.host) {
+                bool okHost = true;
+                for (unsigned i = 0; i < len; i++) {
+                    char c = (char)v[i];
+                    okHost &= (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                              c == '.' || c == '-';
+                }
+                if (okHost) {
+                    memcpy(t.host, v, len);
+                    t.host[len] = 0;
+                }
+            }
+            break;
+        case 2: if (len == 2 && u(2) >= 1024) t.port = u(2); break;
+        case 3: if (len == 4 && u(4) >= 1000 && u(4) <= 50000) t.maxRange = u(4); break;
+        case 4: if (len == 4 && u(4) >= 12000 && u(4) <= 64000) t.bitrate = u(4); break;
+        case 5: if (len == 1 && v[0] <= 1) t.enabled = v[0]; break;
+        case 6: if (len == 2) t.minShim = u(2); break;
+        default: break;  // unknown tags are skipped
+        }
+        p += 2 + len;
+    }
+    *h = t;
+    return true;
+}
+
 void Relay_SetToken(const char* tok) {
     // The buffer is the hex token followed by NULs; keep only hex digits.
     char clean[sizeof g_token] = {};
@@ -870,8 +1001,25 @@ void Relay_SetToken(const char* tok) {
         }
         return;
     }
+    TokenHints h;
+    ParseTokenHints(clean, n, &h);
+    AcquireSRWLockExclusive(&g_lock);
+    if (memcmp(&h, &g_hints, sizeof h) != 0) {
+        g_hints = h;
+        g_hintsGen++;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
     SetIdentityPart(g_token, sizeof g_token, clean);
     SecureZeroMemory(clean, sizeof clean);
+}
+
+int Relay_DescribeTokenHints(const char* hex, char* out, int outLen) {
+    TokenHints h;
+    size_t n = strlen(hex);
+    bool v2 = ParseTokenHints(hex, n, &h);
+    int w = sprintf_s(out, (size_t)outLen, "v2=%d host=%s port=%d range=%d bitrate=%d enabled=%d min=%d", v2 ? 1 : 0,
+                      h.host, h.port, h.maxRange, h.bitrate, h.enabled, h.minShim);
+    return w;
 }
 
 void Relay_SetPosition(int x, int y, int z) {
@@ -916,6 +1064,13 @@ void Relay_SendFrame(const short* pcm, int bytes, int channels) {
         return;
     }
     if (g_codec == 1 && g_enc) {
+        static int s_bitrate = kOpusBitrate;
+        int want = g_hints.bitrate > 0 ? g_hints.bitrate : kOpusBitrate;
+        if (want != s_bitrate) {
+            s_bitrate = want;
+            opus_encoder_ctl(g_enc, OPUS_SET_BITRATE(want));
+            GmeProxy_Logf("# [relay] opus bitrate %d bit/s (from the voice token)\r\n", want);
+        }
         m[5] = 1;
         payload = opus_encode(g_enc, mono, kFrame, m + 6, 1200);
     } else {
