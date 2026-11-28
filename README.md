@@ -75,7 +75,8 @@ voice token can carry hints, which `relay=auto` follows: the relay port and host
 cap, the Opus bitrate, whether voice is on (`voice is turned off on this server` otherwise), and a
 minimum client version (`this server needs voice shim version N or newer; update your kit`). The
 client can't check the token's signature, so hints only steer this client; the relay enforces range
-itself. When the relay refuses a token (bad, mismatched or expired: `voice token expired; change
+itself. Each new token is logged as `voice token: port ..., valid N h` (the hints only, never the
+token). When the relay refuses a token (bad, mismatched or expired: `voice token expired; change
 map or relog`), the client waits for the game to hand it a new one instead of retrying.
 
 ### Audio

@@ -234,8 +234,9 @@ struct TokenHints {
     int bitrate;   // 0 = none
     int enabled;   // -1 = not said
     int minShim;   // 0 = none
+    uint32_t issuedAt, expiresAt;  // 0 for a stock (unsigned) token
 };
-TokenHints g_hints = {"", 0, 0, 0, -1, 0};
+TokenHints g_hints = {"", 0, 0, 0, -1, 0, 0, 0};
 uint32_t g_hintsGen;
 int g_pos[3], g_range = 10000, g_teamMode, g_teamId;
 uint32_t g_stateGen;
@@ -556,6 +557,25 @@ DWORD WINAPI NetThread(void*) {
         ReleaseSRWLockShared(&g_lock);
         if (hintsGen != seenHintsGen) {
             seenHintsGen = hintsGen;
+            // One line per new token: what the server asked for (nothing secret).
+            if (th.expiresAt) {
+                // Only the hints the token carries.
+                char line[200] = "";
+                size_t w = 0;
+                auto add = [&](const char* fmt, auto v) {
+                    w += (size_t)sprintf_s(line + w, sizeof line - w, fmt, v);
+                };
+                if (th.host[0]) add("host %s, ", th.host);
+                if (th.port) add("port %d, ", th.port);
+                if (th.maxRange) add("range %d cm, ", th.maxRange);
+                if (th.bitrate) add("bitrate %d, ", th.bitrate);
+                if (th.enabled >= 0) add("voice %s, ", th.enabled ? "on" : "off");
+                if (th.minShim) add("min version %d, ", th.minShim);
+                GmeProxy_Logf("# [relay] voice token: %svalid %u h\r\n", line,
+                              (unsigned)((th.expiresAt - th.issuedAt) / 3600));
+            } else {
+                GmeProxy_Logf("# [relay] voice token is unsigned (an older server): no server hints\r\n");
+            }
             bool off = th.enabled == 0, old = th.minShim > kShimVersion;
             if (off && !voiceOff) GmeProxy_Logf("# [relay] voice is turned off on this server\r\n");
             if (old && !voiceOff)
@@ -929,10 +949,11 @@ void Relay_SetRoom(const char* v) { SetIdentityPart(g_room, sizeof g_room, v); }
 //   u16 len+TLV | mac[16]
 // A stock token, or one that doesn't parse, gives no hints (false).
 static bool ParseTokenHints(const char* hex, size_t hexLen, TokenHints* h) {
-    *h = TokenHints{"", 0, 0, 0, -1, 0};
+    *h = TokenHints{"", 0, 0, 0, -1, 0, 0, 0};
     unsigned char b[512];
     size_t n = hexLen / 2;
     if (hexLen % 2 || n < 44 || n > sizeof b || !Hex(hex, b, (int)n) || memcmp(b, "DVT2", 4) != 0) return false;
+    auto be32 = [&](size_t at) { return (uint32_t)b[at] << 24 | (uint32_t)b[at + 1] << 16 | (uint32_t)b[at + 2] << 8 | b[at + 3]; };
     size_t p = 24;  // past magic, times, appId and nonce
     for (int i = 0; i < 2; i++) {
         if (p + 1 > n) return false;
@@ -943,7 +964,7 @@ static bool ParseTokenHints(const char* hex, size_t hexLen, TokenHints* h) {
     p += 2;
     if (p + tlvLen + 16 != n) return false;
     size_t end = p + tlvLen;
-    TokenHints t = {"", 0, 0, 0, -1, 0};
+    TokenHints t = {"", 0, 0, 0, -1, 0, be32(4), be32(8)};
     while (p < end) {
         if (p + 2 > end || p + 2 + b[p + 1] > end) return false;
         unsigned tag = b[p], len = b[p + 1];

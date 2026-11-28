@@ -118,6 +118,9 @@ try {
             if ($Auto -and $proxyLog -notmatch "voice token: relay \(game server\):$Port") {
                 $failed++; Write-Host 'relay port not taken from the token'
             }
+            if ($proxyLog -match "voice token: port $Port, [^\r\n]*valid 24 h") {
+                Write-Host "token line: $($Matches[0])"
+            } else { $failed++; Write-Host 'no voice token line logged' }
             if ($procs[$i].ExitCode -ne 0) { $failed++ }
         }
     }
