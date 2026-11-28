@@ -15,7 +15,7 @@ param(
     [string[]]$Overrides = @(),
     [string[]]$Speakers = @(),  # e.g. 10001-10020,13628: fake_speakers (needs fake_join)
     [switch]$Talk,           # speaker_talk: follow each 102 with a 103 (needs -Speakers)
-    [string]$Relay = ''      # host:port of the voice relay (needs fake_join)
+    [string]$Relay = ''      # voice relay (needs fake_join): auto, auto:port or host:port
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'find-game.ps1')
@@ -34,7 +34,9 @@ if ($Speakers) {
 }
 if ($Talk -and -not $Speakers) { throw '-Talk needs -Speakers.' }
 if ($Relay) {
-    if ($Relay -notmatch '^[A-Za-z0-9.-]+:\d{1,5}$') { throw "-Relay must look like host:port, e.g. voice.example.com:19790." }
+    if ($Relay -notmatch '^(auto(:\d{1,5})?|[A-Za-z0-9.-]+:\d{1,5})$') {
+        throw "-Relay must be auto, auto:port, or host:port (e.g. voice.example.com:19790)."
+    }
     if ($Overrides -notcontains 'fake_join') { throw '-Relay needs -Overrides fake_join.' }
 }
 

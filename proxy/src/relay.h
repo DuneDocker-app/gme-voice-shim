@@ -10,9 +10,11 @@
 static const int kRelayMaxPeers = 32;
 static const int kRelayIdLen = 16;
 
-// Starts the network thread for "host:port", sending with `codec` (0 or 1). Safe to call once;
+// Starts the network thread for "host:port", "auto" or "auto:port", sending with `codec` (0 or
+// 1). "auto" uses the address of the game's TCP connection to the battlegroup RabbitMQ on
+// `autoRmqPort` (31982 by default), with relay port 19790 unless given. Safe to call once;
 // later calls are ignored.
-void Relay_Start(const char* hostPort, int codec);
+void Relay_Start(const char* hostPort, int codec, int autoRmqPort);
 bool Relay_Enabled();
 
 // Game state, forwarded from the SDK calls the game makes. The token is the Director's GME

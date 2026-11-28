@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <bcrypt.h>
+#include <iphlpapi.h>
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
@@ -26,7 +27,7 @@ namespace {
 
 const char kMagic[4] = {'D', 'V', 'R', '1'};
 const int kHelloLen = 96, kChallengeLen = 61, kHeaderLen = 21, kTagLen = 16;
-const unsigned char tHello = 0x10, tChallenge = 0x11, tSealed = 0x20;
+const unsigned char tPing = 0x01, tPong = 0x02, tHello = 0x10, tChallenge = 0x11, tSealed = 0x20;
 const unsigned char mAuth = 0x30, mState = 0x31, mAudio = 0x32, mBye = 0x33;
 const unsigned char mWelcome = 0x50, mReject = 0x51, mPeers = 0x52, mAudioFwd = 0x53;
 const int kPcmSamples = 320;  // codec 0: 20 ms at 16 kHz
@@ -226,6 +227,7 @@ Gcm g_c2s, g_s2c;
 uint32_t g_frameSeq;
 LONG g_framesSent, g_framesRecv, g_framesConcealed;
 int g_codec = 1;  // what we send: 0 = 16 kHz PCM (debug), 1 = Opus
+int g_autoRmqPort = 31982;  // relay=auto: the battlegroup RabbitMQ port the game connects to
 OpusEncoder* g_enc;
 
 Speaker* FindSpeaker(const char* id, bool create) {
@@ -381,28 +383,98 @@ void HandleInner(const unsigned char* m, int n) {
     }
 }
 
+// relay=auto: the server the game is logged into. The game keeps TCP connections to the
+// battlegroup's RabbitMQ (port `rmqPort`, 31982 by default); the relay runs on the same host.
+// Picks the remote address with the most such connections. False if there are none yet.
+bool FindGameServer(int rmqPort, char* out, size_t cap) {
+    DWORD size = 0;
+    GetExtendedTcpTable(NULL, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+    if (!size) return false;
+    MIB_TCPTABLE_OWNER_PID* t = (MIB_TCPTABLE_OWNER_PID*)HeapAlloc(GetProcessHeap(), 0, size + 4096);
+    if (!t) return false;
+    size += 4096;
+    bool found = false;
+    if (GetExtendedTcpTable(t, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) == NO_ERROR) {
+        DWORD pid = GetCurrentProcessId(), best = 0;
+        int bestCount = 0;
+        for (DWORD i = 0; i < t->dwNumEntries; i++) {
+            const MIB_TCPROW_OWNER_PID& r = t->table[i];
+            if (r.dwOwningPid != pid || r.dwState != MIB_TCP_STATE_ESTAB || ntohs((u_short)r.dwRemotePort) != rmqPort)
+                continue;
+            int count = 0;
+            for (DWORD j = 0; j < t->dwNumEntries; j++)
+                count += t->table[j].dwOwningPid == pid && t->table[j].dwRemoteAddr == r.dwRemoteAddr &&
+                         ntohs((u_short)t->table[j].dwRemotePort) == rmqPort;
+            if (count > bestCount) bestCount = count, best = r.dwRemoteAddr;
+        }
+        if (bestCount > 0) {
+            in_addr a;
+            a.s_addr = best;
+            found = inet_ntop(AF_INET, &a, out, cap) != NULL;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, t);
+    return found;
+}
+
+void CloseSocket() {
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_sock != INVALID_SOCKET) closesocket(g_sock);
+    g_sock = INVALID_SOCKET;
+    g_sealed = g_authed = false;
+    g_peerCount = 0;
+    g_peersVersion++;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 DWORD WINAPI NetThread(void*) {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+    // "host:port", "auto" or "auto:port".
     char host[128], port[16] = "19790";
     strncpy_s(host, g_hostPort, _TRUNCATE);
     if (char* colon = strrchr(host, ':')) {
         strncpy_s(port, colon + 1, _TRUNCATE);
         *colon = 0;
     }
+    bool autoHost = !_stricmp(host, "auto");
+    char target[128] = "";  // the address in use
     BCRYPT_KEY_HANDLE myKey = NULL;
     unsigned char myPub[32];
     ReplayWindow recvWin;
     ULONGLONG helloAt = 0, lastRecv = 0, lastState = 0, lastStats = GetTickCount64(), retryAfter = 0;
+    ULONGLONG lastFind = 0, pingAt = 0, lastNoServerLog = 0;
     uint32_t authedGen = 0, sentStateGen = 0;
-    bool helloSent = false;
+    bool helloSent = false, probed = false, silentLogged = false;
+    int pings = 0;
+    unsigned char pingNonce[8] = {0};
     for (;;) {
         ULONGLONG now = GetTickCount64();
-        if (g_sock == INVALID_SOCKET && now >= retryAfter) {
+        // relay=auto: find (and keep following) the server the game is connected to.
+        if (autoHost && now - lastFind >= (g_sock == INVALID_SOCKET ? 2000u : 10000u)) {
+            lastFind = now;
+            char found[64];
+            if (FindGameServer(g_autoRmqPort, found, sizeof found)) {
+                if (strcmp(found, target) != 0) {
+                    if (target[0]) GmeProxy_Logf("# [relay] game server changed, reconnecting\r\n");
+                    CloseSocket();
+                    strncpy_s(target, found, _TRUNCATE);
+                    retryAfter = 0;
+                    GmeProxy_Logf("# [relay] auto: game server %s (RabbitMQ port %d), relay port %s\r\n", target,
+                                  g_autoRmqPort, port);
+                }
+            } else if (g_sock == INVALID_SOCKET && now - lastNoServerLog >= 60000) {
+                lastNoServerLog = now;
+                GmeProxy_Logf("# [relay] auto: no game server connection on port %d yet\r\n", g_autoRmqPort);
+            }
+        } else if (!autoHost && !target[0]) {
+            strncpy_s(target, host, _TRUNCATE);
+        }
+        if (g_sock == INVALID_SOCKET && target[0] && now >= retryAfter) {
             addrinfo hints = {}, *ai = NULL;
             hints.ai_family = AF_INET;
             hints.ai_socktype = SOCK_DGRAM;
-            if (getaddrinfo(host, port, &hints, &ai) == 0 && ai) {
+            if (getaddrinfo(target, port, &hints, &ai) == 0 && ai) {
                 SOCKET s = socket(ai->ai_family, SOCK_DGRAM, IPPROTO_UDP);
                 if (s != INVALID_SOCKET && connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
                     DWORD tmo = 100;
@@ -420,7 +492,30 @@ DWORD WINAPI NetThread(void*) {
                 Sleep(100);
                 continue;
             }
-            GmeProxy_Logf("# [relay] socket ready for %s:%s\r\n", host, port);
+            probed = silentLogged = helloSent = false;
+            pings = 0;
+            pingAt = 0;
+        }
+        if (g_sock == INVALID_SOCKET) {
+            Sleep(100);
+            continue;
+        }
+        // Probe with PING until the relay answers (three quick tries, then every 10 s), so a
+        // missing or blocked relay is logged plainly instead of retrying the handshake forever.
+        if (!probed && now - pingAt >= (pings < 3 ? 1000u : 10000u)) {
+            if (pings == 3 && !silentLogged) {
+                silentLogged = true;
+                GmeProxy_Logf("# [relay] no voice relay answering at %s:%s (UDP); retrying every 10 s\r\n", target,
+                              port);
+            }
+            unsigned char ping[13];
+            memcpy(ping, kMagic, 4);
+            ping[4] = tPing;
+            for (int i = 0; i < 8; i++) pingNonce[i] = (unsigned char)(GetTickCount64() >> (i * 3)) ^ (unsigned char)(i * 37);
+            memcpy(ping + 5, pingNonce, 8);
+            send(g_sock, (const char*)ping, sizeof ping, 0);
+            pingAt = now;
+            pings++;
         }
         AcquireSRWLockShared(&g_lock);
         bool haveIdentity = g_user[0] && g_room[0] && g_token[0];
@@ -429,7 +524,7 @@ DWORD WINAPI NetThread(void*) {
         ReleaseSRWLockShared(&g_lock);
 
         // Handshake: HELLO until a CHALLENGE arrives (resend every 3 s).
-        if (haveIdentity && !sealed && (!helloSent || now - helloAt > 3000) && now >= retryAfter) {
+        if (probed && haveIdentity && !sealed && (!helloSent || now - helloAt > 3000) && now >= retryAfter) {
             if (myKey) BCryptDestroyKey(myKey);
             myKey = NULL;
             if (GenKey(&myKey, myPub)) {
@@ -477,7 +572,12 @@ DWORD WINAPI NetThread(void*) {
         unsigned char buf[2048];
         int n = recv(g_sock, (char*)buf, sizeof buf, 0);
         if (n > 0 && memcmp(buf, kMagic, 4) == 0) {
-            if (buf[4] == tChallenge && n == kChallengeLen && helloSent && !sealed) {
+            if (buf[4] == tPong && n == 13 && !probed) {
+                if (memcmp(buf + 5, pingNonce, 8) == 0) {
+                    probed = true;
+                    GmeProxy_Logf("# [relay] relay answering at %s:%s\r\n", target, port);
+                }
+            } else if (buf[4] == tChallenge && n == kChallengeLen && helloSent && !sealed) {
                 BCRYPT_KEY_HANDLE peer = NULL;
                 unsigned char shared[32], kc[16], ks[16];
                 if (ImportKey(buf + 13, NULL, &peer) && Shared(myKey, peer, shared) &&
@@ -579,13 +679,14 @@ bool Relay_SelfTest() {
     return false;
 }
 
-void Relay_Start(const char* hostPort, int codec) {
+void Relay_Start(const char* hostPort, int codec, int autoRmqPort) {
     AcquireSRWLockExclusive(&g_lock);
     bool start = !g_started && hostPort && hostPort[0];
     if (start) {
         g_started = true;
         strncpy_s(g_hostPort, hostPort, _TRUNCATE);
         g_codec = codec == 0 ? 0 : 1;
+        if (autoRmqPort > 0 && autoRmqPort < 65536) g_autoRmqPort = autoRmqPort;
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (!start) return;

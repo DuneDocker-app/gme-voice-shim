@@ -6,6 +6,7 @@
 //                           gmesdk_real.dll. Only checks that the real DLL loads and that
 //                           every export resolves; it calls nothing in the real DLL.
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <math.h>
 #include <stdio.h>
@@ -14,6 +15,8 @@
 #include <string>
 
 #include "fake_delegate.h"
+
+#pragma comment(lib, "ws2_32.lib")
 
 static int g_failures;
 #define CHECK(cond)                                                     \
@@ -407,6 +410,21 @@ static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const 
     setRoom("bgtest_0_Survival_1");
     ptt(1);  // push-to-talk held
 
+    // relay=auto: stand in for the game's TCP connection to the battlegroup RabbitMQ, which is
+    // how the proxy finds the server (and so the relay) when no address is configured.
+    char rmqPort[16] = "";
+    SOCKET rmq = INVALID_SOCKET;
+    if (GetEnvironmentVariableA("SMOKE_RMQ_PORT", rmqPort, sizeof rmqPort)) {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+        rmq = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in sa = {};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons((u_short)atoi(rmqPort));
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(connect(rmq, (sockaddr*)&sa, sizeof sa) == 0);
+    }
+
     SendObj send;
     send.toneHz = myMic;
     SpeakerRecvObj other;
@@ -449,6 +467,12 @@ static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const 
     char codec[8] = "1";
     GetEnvironmentVariableA("SMOKE_RELAY_CODEC", codec, sizeof codec);
     if (codec[0] == '1') CHECK(log.find("[relay] opus ready (libopus 1.5.2") != std::string::npos);
+    CHECK(log.find("[relay] relay answering at") != std::string::npos);
+    if (rmq != INVALID_SOCKET) {
+        CHECK(log.find("[relay] auto: game server 127.0.0.1 (RabbitMQ port " + std::string(rmqPort) + ")") !=
+              std::string::npos);
+        closesocket(rmq);
+    }
     return g_failures;
 }
 
@@ -715,6 +739,9 @@ int main(int argc, char** argv) {
     if (mode == "relay") {
         WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
         WritePrivateProfileStringA("overrides", "relay", argv[3], ini.c_str());
+        char rmqPortIni[16] = "";
+        if (GetEnvironmentVariableA("SMOKE_RMQ_PORT", rmqPortIni, sizeof rmqPortIni))
+            WritePrivateProfileStringA("overrides", "relay_auto_port", rmqPortIni, ini.c_str());
         WritePrivateProfileStringA("overrides", "recv_gate", "0", ini.c_str());  // constant test tone
         WritePrivateProfileStringA("overrides", "mic_capture", "0", ini.c_str());
         WritePrivateProfileStringA("overrides", "relay_test_mix", "1", ini.c_str());  // the fake "mic"

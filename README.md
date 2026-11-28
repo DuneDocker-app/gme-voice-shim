@@ -99,10 +99,15 @@ level and pitch per second.
 
 ## Voice relay client (`relay=`)
 
-`relay=host:port` (with `fake_join=1`) connects to the self-hosted voice relay
+`relay=auto` (with `fake_join=1`) connects to the self-hosted voice relay
 (`runtime/voice-relay` in the selfhost-docker repo; its `protocol.go` is the wire spec) instead of
 looping audio back:
 
+- **Finding the relay.** `auto` uses the server the game is logged into: the address of the game's
+  TCP connection to the battlegroup RabbitMQ (port 31982, or `relay_auto_port`), with relay port
+  19790. `auto:<port>` changes the relay port; `relay=host:port` sets both. The proxy rechecks the
+  connection every 10 s and reconnects when the game moves to another server. Before the handshake
+  it sends the relay's PING and logs `no voice relay answering at ...` if nothing replies.
 - The game's `SetUserID`, `SetRoomID` and `SetAuthKey` (the Director's GME token, kept in memory
   only and never logged), `SetSelfPosition` and the range/team calls go to the relay.
 - The session starts with X25519 (BCrypt curve25519; the scalar must be clamped, and BCrypt returns
@@ -119,10 +124,13 @@ looping audio back:
   buffer, and `GetAudioRecvStreamLevel(id)` reports its level.
 - Log lines start with `# [relay]`.
 
-`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe> [-Codec 0|1]` runs a local relay and two proxy
-instances that must hear each other's test tone; the `relaynomix` smoke mode checks that nothing is sent without the mic
-capture. Install with
-`install-proxy.ps1 -Overrides fake_join -Relay voice.example.com:19790`.
+`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe> [-Codec 0|1] [-Auto]` runs a local relay and two
+proxy instances that must hear each other's test tone (`-Auto` gives them no address, only a stand-in
+RabbitMQ connection); the `relaynomix` smoke mode checks that nothing is sent without the mic
+capture. Install with `install-proxy.ps1 -Overrides fake_join -Relay auto`.
+
+Remote players reach the relay at the host's public address, so the host forwards UDP 19790 to the
+relay machine, like the game's own UDP ports.
 
 ## Running it in the game (test PC only)
 

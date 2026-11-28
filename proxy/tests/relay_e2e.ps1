@@ -13,9 +13,19 @@
 param(
     [Parameter(Mandatory)] [string]$RelayExe,
     [int]$Port = 19791,
-    [ValidateSet(0, 1)] [int]$Codec = 1
+    [ValidateSet(0, 1)] [int]$Codec = 1,
+    # relay=auto: the players get no address. A local TCP listener stands in for the battlegroup
+    # RabbitMQ; each player connects to it, and the proxy must find the relay from that.
+    [switch]$Auto
 )
 $env:SMOKE_RELAY_CODEC = "$Codec"
+$env:SMOKE_RMQ_PORT = ''
+$rmqListener = $null
+if ($Auto) {
+    $rmqListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $rmqListener.Start()  # connections complete in the backlog; nothing needs to accept them
+    $env:SMOKE_RMQ_PORT = "$($rmqListener.LocalEndpoint.Port)"
+}
 $ErrorActionPreference = 'Stop'
 $bin = Join-Path $PSScriptRoot '..\out\bin'
 $work = Join-Path ([IO.Path]::GetTempPath()) ("relay-e2e-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -43,7 +53,8 @@ try {
         New-Item -ItemType Directory -Force $dir | Out-Null
         Copy-Item (Join-Path $bin 'gmesdk.dll') $dir
         Copy-Item (Join-Path $bin 'fake_real.dll') (Join-Path $dir 'gmesdk_real.dll')
-        $args = @('relay', $dir, "127.0.0.1:$Port", $p.id, $p.peer, $p.token, $p.mic, $p.peerMic)
+        $relayAddr = if ($Auto) { "auto:$Port" } else { "127.0.0.1:$Port" }
+        $args = @('relay', $dir, $relayAddr, $p.id, $p.peer, $p.token, $p.mic, $p.peerMic)
         $procs += Start-Process -FilePath (Join-Path $bin 'smoke.exe') -ArgumentList $args -PassThru -NoNewWindow `
             -RedirectStandardOutput (Join-Path $dir 'out.txt')
     }
@@ -58,6 +69,7 @@ try {
 } finally {
     Stop-Process -Id $relay.Id -ErrorAction SilentlyContinue
     $relay.WaitForExit(3000) | Out-Null
+    if ($rmqListener) { $rmqListener.Stop() }
 }
 Write-Host '--- relay log'
 Get-Content $relayLog | Write-Host
