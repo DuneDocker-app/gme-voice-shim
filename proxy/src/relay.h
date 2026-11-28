@@ -47,3 +47,8 @@ int Relay_Level(const char* id);
 
 // RFC 7748 X25519 check of the BCrypt byte order; logs and returns false on mismatch.
 bool Relay_SelfTest();
+
+// Signed (v2) voice tokens carry hints: relay host/port, max range, Opus bitrate, voice on/off
+// and a minimum shim version. relay=auto follows the host and port; off or a newer minimum
+// stops connecting. Formats what `hex` holds, for the smoke test.
+int Relay_DescribeTokenHints(const char* hex, char* out, int outLen);

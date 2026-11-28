@@ -40,8 +40,8 @@ The server owner must turn on the relay (`dune voice-relay enable`) and forward 
 |---|---|
 | **Mic capture** | Records your mic directly through WASAPI (the device the game selected), with AGC and an adaptive noise gate. Game music and NPCs are never sent. |
 | **Push-to-talk** | Sends only while V is held (`RefEnableSendStream`) and the gate is open. |
-| **Relay link** | Finds the relay at the game server's address, logs in with the Director's voice token over an X25519 + AES-128-GCM channel, and pins the relay's identity. |
-| **Audio** | 20 ms Opus frames (48 kHz mono, 24 kbit/s, in-band FEC); per-speaker decoders with loss concealment and a 3-frame jitter buffer. |
+| **Relay link** | Finds the relay at the game server's address, logs in with the signed voice token from the Director over an X25519 + AES-128-GCM channel, and pins the relay's identity. |
+| **Audio** | 20 ms Opus frames (48 kHz mono, 24 kbit/s unless the server sets another, in-band FEC); per-speaker decoders with loss concealment and a 3-frame jitter buffer. |
 | **Game side** | Announces in-range speakers to the game, which binds each one to that player's character and plays their audio through Wwise. |
 
 ## Configuration (`gmeshim.ini`)
@@ -54,8 +54,8 @@ The server owner must turn on the relay (`dune voice-relay enable`) and forward 
 | Setting | Meaning |
 |---|---|
 | `fake_join=1` | Required. Tells the game it joined the voice room |
-| `relay=auto` | Use the game server's address (its RabbitMQ connection, TCP 31982) on port 19790 |
-| `relay=auto:PORT` / `relay=HOST:PORT` | Another port, or an explicit address |
+| `relay=auto` | Use the game server's address (its RabbitMQ connection, TCP 31982) and the relay port from the voice token (19790 if the token has none) |
+| `relay=auto:PORT` / `relay=HOST:PORT` | Force a port, or an explicit address (the token's hints are then ignored) |
 | `relay_pin=FINGERPRINT` | Lock to this relay from the first connection (`install-proxy.ps1 -RelayPin`) |
 | `relay_auto_port` | RabbitMQ port used to find the server (default 31982) |
 | `relay_codec=0` | Send 16 kHz PCM instead of Opus, for debugging |
@@ -69,6 +69,17 @@ Without `relay_pin`, the first identity seen for an address is remembered in
 > follows whichever server you join and remembers each relay separately. `relay_pin` is a single
 > value for every server, so any other server's relay is refused; and `relay=HOST:PORT` always
 > uses that one relay, which rejects you on other servers.
+
+**Server hints.** This is client version 3 (logged as `voice shim version 3`). The server's signed
+voice token can carry hints, which `relay=auto` follows: the relay port and host, the voice range
+cap, the Opus bitrate, whether voice is on (`voice is turned off on this server` otherwise), and a
+minimum client version (`this server needs voice shim version N or newer; update your kit`). The
+client can't check the token's signature, so hints only steer this client; the relay enforces range
+itself. Each new token is logged as `voice token: port ..., valid N h` (the hints only, never the
+token). Once a minute while connected, the log shows frames sent, received and concealed, frames
+lost (with %) and late, how often the jitter buffer ran dry, and the round trip to the relay
+(min/avg/max, from a PING every 15 s). When the relay refuses a token (bad, mismatched or expired: `voice token expired; change
+map or relog`), the client waits for the game to hand it a new one instead of retrying.
 
 ### Audio
 
@@ -112,7 +123,8 @@ The output is `proxy\out\bin\gmesdk.dll`.
 | `smoke.exe tone\|loopback\|speaker\|speakers\|agc\|replay\|mic <dir>` | Each override against the fake DLL |
 | `smoke.exe relaynomix <dir>` | Nothing is sent without mic capture |
 | `smoke.exe real <dir>` | The game's DLL loads behind the proxy and all 105 exports resolve |
-| `tests\relay_e2e.ps1 -RelayExe <exe> [-Codec 0\|1] [-Auto] [-PinMismatch]` | A local relay and two proxies hear each other's tone and pin the relay |
+| `hints_test.exe` | Token-hint parsing against tokens made by the server's token library |
+| `tests\relay_e2e.ps1 -RelayExe <exe> [-Codec 0\|1] [-Auto] [-PinMismatch] [-VoiceOff] [-TooOld] [-Expired]` | A local relay and two proxies hear each other's tone and pin the relay; the relay mints signed tokens. The last three check that the client stops for a voice-off hint, a newer minimum version, or an expired token |
 
 Each `<dir>` holds the proxy as `gmesdk.dll` and the target as `gmesdk_real.dll`.
 
