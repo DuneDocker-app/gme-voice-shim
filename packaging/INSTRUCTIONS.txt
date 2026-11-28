@@ -1,0 +1,98 @@
+GME Voice Shim @VERSION@
+====================
+
+Adds in-game proximity voice chat on self-hosted Dune: Awakening servers that
+run the Dune Docker voice relay. It replaces one game file, gmesdk.dll.
+
+WARNING: only use it on self-hosted servers, and always launch with BattlEye
+off. A modified game file on an official server risks a ban. Put the original
+file back (see Undo) before playing on official servers.
+
+Files in this zip
+-----------------
+  gmesdk.dll    the voice shim, release @VERSION@ (voice shim version @COMPAT@)
+                (SHA256 @SHA256@)
+  gmeshim.ini   turns on voice through the server's voice relay
+  LICENSE, THIRD-PARTY-NOTICES.md
+                licenses for the voice shim (MIT) and for libopus, which is
+                inside gmesdk.dll (BSD 3-Clause); not needed in the game folder
+
+Already have an earlier version installed?
+------------------------------------------
+Close the game, then copy this zip's gmesdk.dll and gmeshim.ini over the ones
+in the folder below (replace both). Leave gmesdk_real.dll alone. Skip to
+"Playing".
+
+Install
+-------
+1. Close Dune completely.
+
+2. Open this folder (adjust the start if your Steam library is somewhere else):
+     <Steam library>\steamapps\common\DuneAwakening\DuneSandbox\Plugins\TencentGME_Wwise\ThirdParty\x64_vc160\Release\bin
+   (In Steam: right-click Dune: Awakening > Manage > Browse local files, then go
+   down into the folders above, starting at DuneSandbox.)
+
+3. Check the game's original file is the expected version. In PowerShell, in
+   that folder:
+     Get-FileHash .\gmesdk.dll
+   It must be @GAME_SHA256@.
+   If it isn't, stop: this release doesn't support your game version.
+
+4. Rename the game's gmesdk.dll to gmesdk_real.dll (keep it, the shim needs it).
+
+5. Copy gmesdk.dll and gmeshim.ini from this zip into the same folder.
+   The folder now has gmesdk.dll (shim), gmesdk_real.dll (original) and gmeshim.ini.
+
+6. In Steam: right-click Dune: Awakening > Properties > General > Launch Options,
+   and enter:  -nobattleye
+
+Playing
+-------
+1. Start the game and join your server. Voice connects by itself to the server's
+   voice relay; there is nothing to set up. The first time, it remembers the
+   relay's identity (in %LOCALAPPDATA%\GmeProxy\relay-pins.ini) and from then on
+   refuses any other relay at that address.
+
+2. Stand close to another player who also has the shim (the server sets the
+   range, normally 100 m). Hold V to talk, as with normal in-game voice.
+
+What to expect: you hear other players live, coming from their characters, with
+a talking icon over their heads while they speak. Walk apart and they fade out
+of range. Only your microphone is sent (compressed, encrypted), and only while
+you hold V; the game's music and NPCs are never sent. Windows will show the
+microphone as in use while the game runs.
+
+Playing on several servers: it works on any server that runs the voice relay,
+with nothing to change. gmeshim.ini has relay=auto, which follows whichever
+server you join and remembers each server's relay separately. Don't add
+relay_pin= or change relay= to a fixed address: either one locks you to a
+single server's relay, and voice stops working on the others. Servers without
+a relay just have no voice.
+
+If voice doesn't work
+---------------------
+Look in the newest log file in %LOCALAPPDATA%\GmeProxy\ (paste that into the
+Explorer address bar) for lines starting with "# [relay]":
+
+  no voice relay answering      the server has no relay, or its UDP port isn't
+                                reachable: ask the server owner
+  this server needs voice shim  get a newer release from the page below
+  voice token expired           change map or relog
+  relay identity changed        the server's relay was replaced: check with the
+                                server owner, then delete that address's line
+                                in relay-pins.ini
+
+Login keys are blanked out of the log, but it does hold server addresses, your
+voice ID and the voice room, so look through it before you share it.
+
+Updates and problem reports: https://github.com/DuneDocker-app/gme-voice-shim
+
+Undo
+----
+1. Close the game.
+2. In that same folder, delete gmesdk.dll and gmeshim.ini.
+3. Rename gmesdk_real.dll back to gmesdk.dll.
+4. Remove -nobattleye from Launch Options.
+5. Optionally delete %LOCALAPPDATA%\GmeProxy\ (logs and the remembered relay identity).
+If anything looks wrong, use Steam: right-click the game > Properties >
+Installed Files > Verify integrity of game files. That restores the original.

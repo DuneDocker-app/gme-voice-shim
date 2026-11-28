@@ -144,6 +144,17 @@ version) and in the log's first line; `-dirty` means it was built with uncommitt
 To release: update `VERSION` and [CHANGELOG.md](CHANGELOG.md), commit, build and test from a clean
 checkout of that commit, then tag it `v<VERSION>`.
 
+The release zip holds the built `gmesdk.dll`, a `gmeshim.ini` with `fake_join=1` and `relay=auto`
+under `[overrides]`, `LICENSE`, `THIRD-PARTY-NOTICES.md`, and
+[packaging/INSTRUCTIONS.txt](packaging/INSTRUCTIONS.txt) with its placeholders filled in:
+
+| Placeholder | Value |
+|---|---|
+| `@VERSION@` | The release in `VERSION` |
+| `@COMPAT@` | `kShimVersion` |
+| `@SHA256@` | SHA256 of the built `gmesdk.dll` |
+| `@GAME_SHA256@` | SHA256 of the supported game `gmesdk.dll` (`-ExpectedSha256` in `install-proxy.ps1`) |
+
 ### After a game patch
 
 Regenerate the export list, rebuild, and pass the new hash to `install-proxy.ps1 -ExpectedSha256`:
