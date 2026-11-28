@@ -70,7 +70,7 @@ Without `relay_pin`, the first identity seen for an address is remembered in
 > value for every server, so any other server's relay is refused; and `relay=HOST:PORT` always
 > uses that one relay, which rejects you on other servers.
 
-**Server hints.** This is client version 3 (logged as `voice shim version 3`). The server's signed
+**Server hints.** This is compatibility version 3 (logged as `voice shim version 3`). The server's signed
 voice token can carry hints, which `relay=auto` follows: the relay port and host, the voice range
 cap, the Opus bitrate, whether voice is on (`voice is turned off on this server` otherwise), and a
 minimum client version (`this server needs voice shim version N or newer; update your kit`). The
@@ -127,6 +127,22 @@ The output is `proxy\out\bin\gmesdk.dll`.
 | `tests\relay_e2e.ps1 -RelayExe <exe> [-Codec 0\|1] [-Auto] [-PinMismatch] [-VoiceOff] [-TooOld] [-Expired]` | A local relay and two proxies hear each other's tone and pin the relay; the relay mints signed tokens. The last three check that the client stops for a voice-off hint, a newer minimum version, or an expired token |
 
 Each `<dir>` holds the proxy as `gmesdk.dll` and the target as `gmesdk_real.dll`.
+
+### Versions
+
+| Number | Where | Changes when |
+|---|---|---|
+| Release, e.g. `0.3.0` | `VERSION`, tag `v0.3.0` | Every release |
+| Compatibility, `3` | `kShimVersion` in `relay.cpp` | Servers may need to refuse older clients (`--min-shim`) |
+| Wire protocol, `2` | `kProtoVer` in `relay.cpp` | The packet format changes |
+
+While the release is 0.x, its middle number equals the compatibility number, so a client told it
+needs voice shim version 4 needs release 0.4.0 or newer; the build fails if the two disagree. Fixes
+raise only the last number. The DLL shows its release and commit under Properties > Details (Product
+version) and in the log's first line; `-dirty` means it was built with uncommitted changes.
+
+To release: update `VERSION` and [CHANGELOG.md](CHANGELOG.md), commit, build and test from a clean
+checkout of that commit, then tag it `v<VERSION>`.
 
 ### After a game patch
 

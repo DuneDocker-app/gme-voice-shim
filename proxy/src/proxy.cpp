@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "names.h"
+#include "version.h"
 
 extern "C" {
 void* g_gmeproxy_real[GMEPROXY_TOTAL];
@@ -152,7 +153,7 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
         wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"gmesdk_real.dll");
         g_real = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     }
-    Logf("# gmeproxy 1b pid=%lu exports=%d real=%s err=%lu wrap_delegates=%d\r\n",
+    Logf("# gme-voice-shim " GMESHIM_VERSION " (" GMESHIM_COMMIT ") pid=%lu exports=%d real=%s err=%lu wrap_delegates=%d\r\n",
          GetCurrentProcessId(), GMEPROXY_COUNT, g_real ? "loaded" : "MISSING",
          g_real ? 0 : GetLastError(), g_wrapDelegates ? 1 : 0);
     int missing = 0;

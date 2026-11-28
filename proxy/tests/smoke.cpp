@@ -15,6 +15,7 @@
 #include <string>
 
 #include "fake_delegate.h"
+#include "version.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -143,6 +144,7 @@ static int RunFake(HMODULE m, const std::string& logDir) {
 
     std::string log = ReadLogs(logDir);
     CHECK(!log.empty());
+    CHECK(log.find("# gme-voice-shim " GMESHIM_VERSION " (" GMESHIM_COMMIT ") pid=") != std::string::npos);
     CHECK(log.find("resolved 21/105") != std::string::npos);
     CHECK(log.find("# [override] no gmeshim.ini: overrides off") != std::string::npos);
     CHECK(log.find("> GMESDK_SetServerAudioRoute") != std::string::npos);

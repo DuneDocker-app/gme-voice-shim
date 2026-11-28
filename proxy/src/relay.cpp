@@ -38,7 +38,8 @@ const int kFrame = 960;       // 20 ms at 48 kHz: what the jitter buffer holds a
 const int kJitterFrames = 12, kJitterStart = 3;
 const int kOpusBitrate = 24000;  // unless the voice token says otherwise
 // Servers can require at least this version through the token's minimum-version hint.
-// 2 = protocol v2 (Phase A); 3 = reads signed-token hints.
+// 2 = protocol v2 (Phase A); 3 = reads signed-token hints. While ../../VERSION is 0.x, its minor
+// version must equal this (gen_version.py checks).
 const int kShimVersion = 3;
 
 // ---- small helpers -------------------------------------------------------------------------
