@@ -216,6 +216,12 @@ void Ov_Init(const wchar_t* dllDir) {
     }
     if (g_relayOn) {
         GmeProxy_Logf("# [override] relay=%s\r\n", g_cfg.relay);
+        wchar_t pinW[40];
+        char pin[40];
+        GetPrivateProfileStringW(L"overrides", L"relay_pin", L"", pinW, 40, ini);
+        _snprintf_s(pin, sizeof pin, _TRUNCATE, "%ls", pinW);
+        if (pin[0]) GmeProxy_Logf("# [override] relay_pin=%s\r\n", pin);
+        Relay_SetPin(pin);
         Relay_Start(g_cfg.relay, (int)GetPrivateProfileIntW(L"overrides", L"relay_codec", 1, ini),
                     (int)GetPrivateProfileIntW(L"overrides", L"relay_auto_port", 31982, ini));
         g_relayOn = Relay_Enabled();  // off if the crypto self-test failed

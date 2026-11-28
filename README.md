@@ -113,9 +113,18 @@ looping audio back:
 - The game's `SetUserID`, `SetRoomID` and `SetAuthKey` (the Director's GME token, kept in memory
   only and never logged), `SetSelfPosition` and the range/team calls go to the relay. An empty or
   short token (the game sends one while quitting) is ignored instead of logging out.
-- The session starts with X25519 (BCrypt curve25519; the scalar must be clamped, and BCrypt returns
-  the shared secret byte-reversed, which a startup self-test against RFC 7748 checks), then
-  HKDF-SHA256 and AES-128-GCM. The token only travels inside that channel.
+- The session uses protocol version 2. The first HELLO gets a RETRY with an address cookie, and the
+  HELLO that carries it gets the CHALLENGE. The keys come from two X25519 agreements: with the
+  relay's ephemeral key and with its long-term identity key (BCrypt curve25519; the scalar must be
+  clamped, and BCrypt returns the shared secret byte-reversed, which a startup self-test against
+  RFC 7748 checks). They go through HKDF-SHA256 to AES-128-GCM. The token only travels inside that
+  channel. A version-1 relay doesn't answer.
+- **Relay identity pinning.** The first identity key seen for a relay address is stored in
+  `%LOCALAPPDATA%\GmeProxy\relay-pins.ini` (or `GMEPROXY_PINFILE`). A different key later is refused
+  with `relay identity changed for <address>`. `relay_pin=<fingerprint>` (from
+  `dune voice-relay status`; `install-proxy.ps1 -RelayPin`) pins it up front instead.
+- A REJECT is logged with its reason. "This voice ID is connected from another address" clears
+  once the old session has been silent for 3 s.
 - While push-to-talk is held and the gate is open, each 20 ms frame from the shim's own WASAPI mic
   capture (after AGC) goes out as Opus (48 kHz mono, 24 kbit/s, in-band FEC); `relay_codec=0` sends
   16 kHz mono PCM instead, for debugging. If that capture isn't running, nothing is sent: the send
@@ -127,9 +136,10 @@ looping audio back:
   buffer, and `GetAudioRecvStreamLevel(id)` reports its level.
 - Log lines start with `# [relay]`.
 
-`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe> [-Codec 0|1] [-Auto]` runs a local relay and two
-proxy instances that must hear each other's test tone (`-Auto` gives them no address, only a stand-in
-RabbitMQ connection); the `relaynomix` smoke mode checks that nothing is sent without the mic
+`tests\relay_e2e.ps1 -RelayExe <voice-relay.exe> [-Codec 0|1] [-Auto] [-PinMismatch]` runs a local
+relay and two proxy instances that must hear each other's test tone and pin the relay's identity
+(`-Auto` gives them no address, only a stand-in RabbitMQ connection; `-PinMismatch` pre-pins another
+key, and both must refuse). The `relaynomix` smoke mode checks that nothing is sent without the mic
 capture. Install with `install-proxy.ps1 -Overrides fake_join -Relay auto`.
 
 Remote players reach the relay at the host's public address, so the host forwards UDP 19790 to the

@@ -15,7 +15,8 @@ param(
     [string[]]$Overrides = @(),
     [string[]]$Speakers = @(),  # e.g. 10001-10020,13628: fake_speakers (needs fake_join)
     [switch]$Talk,           # speaker_talk: follow each 102 with a 103 (needs -Speakers)
-    [string]$Relay = ''      # voice relay (needs fake_join): auto, auto:port or host:port
+    [string]$Relay = '',     # voice relay (needs fake_join): auto, auto:port or host:port
+    [string]$RelayPin = ''   # relay_pin: the fingerprint from `dune voice-relay status` (needs -Relay)
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'find-game.ps1')
@@ -38,6 +39,10 @@ if ($Relay) {
         throw "-Relay must be auto, auto:port, or host:port (e.g. voice.example.com:19790)."
     }
     if ($Overrides -notcontains 'fake_join') { throw '-Relay needs -Overrides fake_join.' }
+}
+if ($RelayPin) {
+    if (-not $Relay) { throw '-RelayPin needs -Relay.' }
+    if ($RelayPin -notmatch '^[0-9a-fA-F]{32}$') { throw '-RelayPin must be the 32-character fingerprint from dune voice-relay status.' }
 }
 
 $bin = Join-Path $GameDir 'DuneSandbox\Plugins\TencentGME_Wwise\ThirdParty\x64_vc160\Release\bin'
@@ -70,6 +75,7 @@ if ($Overrides.Count -gt 0) {
     if ($Speakers) { $lines += "fake_speakers=$Speakers" }
     if ($Talk) { $lines += 'speaker_talk=1' }
     if ($Relay) { $lines += "relay=$Relay" }
+    if ($RelayPin) { $lines += "relay_pin=$($RelayPin.ToLowerInvariant())" }
     Set-Content -Path $ini -Value $lines -Encoding ascii
     Write-Host "Overrides enabled: $($Overrides -join ', ')$(if ($Speakers) { "; fake_speakers=$Speakers" })$(if ($Relay) { "; relay=$Relay" })"
 } else {

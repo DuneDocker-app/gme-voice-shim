@@ -1,6 +1,8 @@
-// Voice relay client. Wire format: dune-voice-relay protocol.go (version 1).
-// X25519 (BCrypt, curve25519) -> HKDF-SHA256 -> AES-128-GCM per direction; the GME token
-// only ever travels inside the sealed channel.
+// Voice relay client. Wire format: dune-voice-relay protocol.go (version 2).
+// HELLO -> RETRY (address cookie) -> HELLO with cookie -> CHALLENGE with the relay's ephemeral
+// and static X25519 keys. Keys: HKDF-SHA256 over both key agreements -> AES-128-GCM per
+// direction. The static key is pinned per relay address (trust on first use, or relay_pin=).
+// The GME token only ever travels inside the sealed channel.
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -25,9 +27,10 @@
 
 namespace {
 
-const char kMagic[4] = {'D', 'V', 'R', '1'};
-const int kHelloLen = 96, kChallengeLen = 61, kHeaderLen = 21, kTagLen = 16;
-const unsigned char tPing = 0x01, tPong = 0x02, tHello = 0x10, tChallenge = 0x11, tSealed = 0x20;
+const char kMagic[4] = {'D', 'V', 'R', '2'};
+const unsigned char kProtoVer = 2;
+const int kHelloLen = 96, kChallengeLen = 93, kRetryLen = 21, kCookieLen = 16, kHeaderLen = 21, kTagLen = 16;
+const unsigned char tPing = 0x01, tPong = 0x02, tHello = 0x10, tChallenge = 0x11, tRetry = 0x12, tSealed = 0x20;
 const unsigned char mAuth = 0x30, mState = 0x31, mAudio = 0x32, mBye = 0x33;
 const unsigned char mWelcome = 0x50, mReject = 0x51, mPeers = 0x52, mAudioFwd = 0x53;
 const int kPcmSamples = 320;  // codec 0: 20 ms at 16 kHz
@@ -59,7 +62,7 @@ void Reverse(unsigned char* p, int n) {
 
 // ---- crypto ----------------------------------------------------------------------------------
 
-BCRYPT_ALG_HANDLE g_ecdh, g_aes, g_hmac;
+BCRYPT_ALG_HANDLE g_ecdh, g_aes, g_hmac, g_sha;
 bool g_revKeys, g_revSecret;  // byte order BCrypt uses for curve25519, found by Relay_SelfTest
 
 bool OpenAlgs() {
@@ -72,8 +75,20 @@ bool OpenAlgs() {
     if (!NT_SUCCESS(BCryptSetProperty(g_aes, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_GCM,
                                       sizeof(BCRYPT_CHAIN_MODE_GCM), 0)))
         return false;
+    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&g_sha, BCRYPT_SHA256_ALGORITHM, NULL, 0))) return false;
     return NT_SUCCESS(BCryptOpenAlgorithmProvider(&g_hmac, BCRYPT_SHA256_ALGORITHM, NULL,
                                                   BCRYPT_ALG_HANDLE_HMAC_FLAG));
+}
+
+// The relay's fingerprint: SHA-256 of its static public key, first 16 bytes, lowercase hex.
+bool Fingerprint(const unsigned char pub[32], char out[33]) {
+    BCRYPT_HASH_HANDLE h;
+    unsigned char d[32];
+    if (!NT_SUCCESS(BCryptCreateHash(g_sha, &h, NULL, 0, NULL, 0, 0))) return false;
+    bool ok = NT_SUCCESS(BCryptHashData(h, (PUCHAR)pub, 32, 0)) && NT_SUCCESS(BCryptFinishHash(h, d, 32, 0));
+    BCryptDestroyHash(h);
+    for (int i = 0; ok && i < 16; i++) sprintf_s(out + 2 * i, 3, "%02x", d[i]);
+    return ok;
 }
 
 bool HmacSha256(const unsigned char* key, ULONG klen, const unsigned char* a, ULONG alen,
@@ -87,7 +102,8 @@ bool HmacSha256(const unsigned char* key, ULONG klen, const unsigned char* a, UL
     return ok;
 }
 
-// HKDF-SHA256 (RFC 5869) with a 16-byte output, as Go's hkdf.Key(sha256.New, ..., 16).
+// HKDF-SHA256 (RFC 5869) with a 16-byte output, as Go's hkdf.Key(sha256.New, ..., 16). `info`
+// must be shorter than 63 characters.
 bool Hkdf16(const unsigned char* secret, ULONG slen, const unsigned char* salt, ULONG saltLen,
             const char* info, unsigned char out[16]) {
     unsigned char prk[32], t[32];
@@ -228,6 +244,7 @@ uint32_t g_frameSeq;
 LONG g_framesSent, g_framesRecv, g_framesConcealed;
 int g_codec = 1;  // what we send: 0 = 16 kHz PCM (debug), 1 = Opus
 int g_autoRmqPort = 31982;  // relay=auto: the battlegroup RabbitMQ port the game connects to
+char g_pin[40];             // relay_pin= (a fingerprint); empty = trust on first use
 OpusEncoder* g_enc;
 
 Speaker* FindSpeaker(const char* id, bool create) {
@@ -299,12 +316,16 @@ void HandleInner(const unsigned char* m, int n) {
         ReleaseSRWLockExclusive(&g_lock);
         GmeProxy_Logf("# [relay] joined as voice ID %s\r\n", g_user);
         break;
-    case mReject:
-        GmeProxy_Logf("# [relay] rejected (reason %d)\r\n", n > 1 ? m[1] : -1);
+    case mReject: {
+        static const char* why[] = {"?", "bad token", "token is for another voice ID or room", "AppID differs",
+                                    "relay full", "not logged in", "this voice ID is connected from another address"};
+        int r = n > 1 ? m[1] : 0;
+        GmeProxy_Logf("# [relay] rejected (reason %d: %s)\r\n", r, why[r >= 0 && r < 7 ? r : 0]);
         AcquireSRWLockExclusive(&g_lock);
         g_sealed = g_authed = false;
         ReleaseSRWLockExclusive(&g_lock);
         break;
+    }
     case mPeers: {
         if (n < 3) return;
         int count = m[1] << 8 | m[2], off = 3;
@@ -417,6 +438,47 @@ bool FindGameServer(int rmqPort, char* out, size_t cap) {
     return found;
 }
 
+// %LOCALAPPDATA%\GmeProxy\relay-pins.ini ([pins] host:port=static key hex), or GMEPROXY_PINFILE.
+void PinFile(char* out, DWORD cap) {
+    DWORD n = GetEnvironmentVariableA("GMEPROXY_PINFILE", out, cap);
+    if (n && n < cap) return;
+    char base[MAX_PATH];
+    n = GetEnvironmentVariableA("LOCALAPPDATA", base, sizeof base);
+    if (!n || n >= sizeof base) strcpy_s(base, ".");
+    char dir[MAX_PATH];
+    _snprintf_s(dir, sizeof dir, _TRUNCATE, "%s\\GmeProxy", base);
+    CreateDirectoryA(dir, NULL);
+    _snprintf_s(out, cap, _TRUNCATE, "%s\\relay-pins.ini", dir);
+}
+
+// Whether `pub` may be the relay at target:port. relay_pin= decides when set; otherwise the
+// first key seen for that address is stored and later ones must match it.
+bool CheckRelayIdentity(const char* target, const char* port, const unsigned char pub[32]) {
+    char fp[33] = "", hex[65], key[160], file[MAX_PATH], stored[80] = "";
+    if (!Fingerprint(pub, fp)) return false;
+    for (int i = 0; i < 32; i++) sprintf_s(hex + 2 * i, 3, "%02x", pub[i]);
+    if (g_pin[0]) {
+        if (!_stricmp(g_pin, fp)) return true;
+        GmeProxy_Logf("# [relay] relay identity %s doesn't match relay_pin=%s: not connecting\r\n", fp, g_pin);
+        return false;
+    }
+    _snprintf_s(key, sizeof key, _TRUNCATE, "%s:%s", target, port);
+    PinFile(file, sizeof file);
+    GetPrivateProfileStringA("pins", key, "", stored, sizeof stored, file);
+    if (!stored[0]) {
+        WritePrivateProfileStringA("pins", key, hex, file);
+        GmeProxy_Logf("# [relay] first contact with %s: pinned relay identity %s\r\n", key, fp);
+        return true;
+    }
+    if (!_stricmp(stored, hex)) return true;
+    unsigned char old[32];
+    char oldFp[33] = "?";
+    if (strlen(stored) == 64 && Hex(stored, old, 32)) Fingerprint(old, oldFp);
+    GmeProxy_Logf("# [relay] relay identity changed for %s: expected %s, got %s; not connecting. If the "
+                  "server owner rotated it, delete that line in %s\r\n", key, oldFp, fp, file);
+    return false;
+}
+
 void CloseSocket() {
     AcquireSRWLockExclusive(&g_lock);
     if (g_sock != INVALID_SOCKET) closesocket(g_sock);
@@ -440,7 +502,8 @@ DWORD WINAPI NetThread(void*) {
     bool autoHost = !_stricmp(host, "auto");
     char target[128] = "";  // the address in use
     BCRYPT_KEY_HANDLE myKey = NULL;
-    unsigned char myPub[32];
+    unsigned char myPub[32], cookie[kCookieLen] = {0};
+    bool haveCookie = false;
     ReplayWindow recvWin;
     ULONGLONG helloAt = 0, lastRecv = 0, lastState = 0, lastStats = GetTickCount64(), retryAfter = 0;
     ULONGLONG lastFind = 0, pingAt = 0, lastNoServerLog = 0;
@@ -544,15 +607,17 @@ DWORD WINAPI NetThread(void*) {
         uint32_t idGen = g_identityGen, stGen = g_stateGen;
         ReleaseSRWLockShared(&g_lock);
 
-        // Handshake: HELLO until a CHALLENGE arrives (resend every 3 s).
+        // Handshake: HELLO until a CHALLENGE arrives (a fresh key every 3 s). The relay answers the
+        // first HELLO with a RETRY cookie, which the next HELLO (same key) carries.
         if (probed && haveIdentity && !sealed && (!helloSent || now - helloAt > 3000) && now >= retryAfter) {
             if (myKey) BCryptDestroyKey(myKey);
             myKey = NULL;
+            haveCookie = false;
             if (GenKey(&myKey, myPub)) {
                 unsigned char hello[kHelloLen] = {0};
                 memcpy(hello, kMagic, 4);
                 hello[4] = tHello;
-                hello[5] = 1;
+                hello[5] = kProtoVer;
                 memcpy(hello + 6, myPub, 32);
                 send(g_sock, (const char*)hello, kHelloLen, 0);
                 helloSent = true;
@@ -598,24 +663,48 @@ DWORD WINAPI NetThread(void*) {
                     probed = true;
                     GmeProxy_Logf("# [relay] relay answering at %s:%s\r\n", target, port);
                 }
-            } else if (buf[4] == tChallenge && n == kChallengeLen && helloSent && !sealed) {
-                BCRYPT_KEY_HANDLE peer = NULL;
-                unsigned char shared[32], kc[16], ks[16];
-                if (ImportKey(buf + 13, NULL, &peer) && Shared(myKey, peer, shared) &&
-                    Hkdf16(shared, 32, buf + 45, 16, "dvr1 c2s", kc) && Hkdf16(shared, 32, buf + 45, 16, "dvr1 s2c", ks)) {
-                    AcquireSRWLockExclusive(&g_lock);
-                    g_session = GetU64(buf + 5);
-                    g_sendSeq = 0;
-                    g_sealed = g_c2s.Init(kc) && g_s2c.Init(ks);
-                    g_authed = false;
-                    ReleaseSRWLockExclusive(&g_lock);
-                    lastRecv = now;
+            } else if (buf[4] == tRetry && n == kRetryLen && helloSent && !sealed && !haveCookie && myKey) {
+                memcpy(cookie, buf + 5, kCookieLen);
+                haveCookie = true;
+                unsigned char hello[kHelloLen] = {0};
+                memcpy(hello, kMagic, 4);
+                hello[4] = tHello;
+                hello[5] = kProtoVer;
+                memcpy(hello + 6, myPub, 32);
+                memcpy(hello + 38, cookie, kCookieLen);
+                send(g_sock, (const char*)hello, kHelloLen, 0);
+                helloAt = now;
+            } else if (buf[4] == tChallenge && n == kChallengeLen && helloSent && !sealed && haveCookie) {
+                // session u64 | serverEph[32] | serverStatic[32] | salt[16]
+                const unsigned char *eph = buf + 13, *stat = buf + 45, *salt = buf + 77;
+                if (!CheckRelayIdentity(target, port, stat)) {
                     helloSent = false;
+                    retryAfter = now + 30000;
+                } else {
+                    BCRYPT_KEY_HANDLE pe = NULL, ps = NULL;
+                    unsigned char ikm[64], kc[16], ks[16], hs[16 + 96];
+                    memcpy(hs, salt, 16);
+                    memcpy(hs + 16, myPub, 32);
+                    memcpy(hs + 48, eph, 32);
+                    memcpy(hs + 80, stat, 32);
+                    if (ImportKey(eph, NULL, &pe) && ImportKey(stat, NULL, &ps) && Shared(myKey, pe, ikm) &&
+                        Shared(myKey, ps, ikm + 32) && Hkdf16(ikm, 64, hs, sizeof hs, "dvr2 c2s", kc) &&
+                        Hkdf16(ikm, 64, hs, sizeof hs, "dvr2 s2c", ks)) {
+                        AcquireSRWLockExclusive(&g_lock);
+                        g_session = GetU64(buf + 5);
+                        g_sendSeq = 0;
+                        g_sealed = g_c2s.Init(kc) && g_s2c.Init(ks);
+                        g_authed = false;
+                        ReleaseSRWLockExclusive(&g_lock);
+                        lastRecv = now;
+                        helloSent = false;
+                    }
+                    if (pe) BCryptDestroyKey(pe);
+                    if (ps) BCryptDestroyKey(ps);
+                    SecureZeroMemory(ikm, sizeof ikm);
+                    SecureZeroMemory(kc, sizeof kc);
+                    SecureZeroMemory(ks, sizeof ks);
                 }
-                if (peer) BCryptDestroyKey(peer);
-                SecureZeroMemory(shared, sizeof shared);
-                SecureZeroMemory(kc, sizeof kc);
-                SecureZeroMemory(ks, sizeof ks);
             } else if (buf[4] == tSealed && n >= kHeaderLen + kTagLen && sealed) {
                 uint64_t seq = GetU64(buf + 13);
                 unsigned char inner[2048];
@@ -734,6 +823,12 @@ void Relay_Start(const char* hostPort, int codec, int autoRmqPort) {
     }
     HANDLE t = CreateThread(NULL, 0, NetThread, NULL, 0, NULL);
     if (t) CloseHandle(t);
+}
+
+void Relay_SetPin(const char* fingerprint) {
+    AcquireSRWLockExclusive(&g_lock);
+    if (!g_started) strncpy_s(g_pin, fingerprint ? fingerprint : "", _TRUNCATE);
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 bool Relay_Enabled() {

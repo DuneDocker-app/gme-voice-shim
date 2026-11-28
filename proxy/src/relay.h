@@ -1,5 +1,5 @@
-// Client side of the self-hosted voice relay (dune-voice-relay; wire format in the relay's
-// protocol.go). A network thread keeps one encrypted UDP session; the overrides feed it the
+// Client side of the self-hosted voice relay (dune-voice-relay; wire format version 2 in the
+// relay's protocol.go). A network thread keeps one encrypted UDP session; the overrides feed it the
 // game's identity, token, position and mic frames, and read back in-range speakers and their
 // audio. Audio travels as Opus (codec 1, 48 kHz mono, 24 kbit/s) or, for debugging, 16 kHz mono
 // PCM (codec 0); incoming frames of either codec are accepted.
@@ -16,6 +16,10 @@ static const int kRelayIdLen = 16;
 // later calls are ignored.
 void Relay_Start(const char* hostPort, int codec, int autoRmqPort);
 bool Relay_Enabled();
+// relay_pin=: the relay's identity fingerprint (32 hex characters, from `dune voice-relay
+// status`). Without it the first identity seen per relay address is pinned in
+// %LOCALAPPDATA%\GmeProxy\relay-pins.ini (or GMEPROXY_PINFILE). Call before Relay_Start.
+void Relay_SetPin(const char* fingerprint);
 
 // Game state, forwarded from the SDK calls the game makes. The token is the Director's GME
 // auth buffer (hex, NUL-padded); it is kept in memory only and never logged.
