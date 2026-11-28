@@ -4,7 +4,7 @@
 
 **In-game proximity voice for self-hosted Dune: Awakening servers**
 
-![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D4) ![Language](https://img.shields.io/badge/C%2B%2B-MSVC%202022-00599C) ![Codec](https://img.shields.io/badge/Codec-Opus%201.5.2-blue) ![Encryption](https://img.shields.io/badge/Encryption-X25519%20%2B%20AES--GCM-blue) ![BattlEye](https://img.shields.io/badge/BattlEye-Off%20required-red) ![Status](https://img.shields.io/badge/Status-Experimental-orange) [![DuneDocker.app](https://img.shields.io/badge/Website-DuneDocker.app-f47fff)](https://dunedocker.app/)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D4) ![Language](https://img.shields.io/badge/C%2B%2B-MSVC%202022-00599C) ![Codec](https://img.shields.io/badge/Codec-Opus%201.5.2-blue) ![Encryption](https://img.shields.io/badge/Encryption-X25519%20%2B%20AES--GCM-blue) ![BattlEye](https://img.shields.io/badge/BattlEye-Off%20required-red) ![Status](https://img.shields.io/badge/Status-Experimental-orange) [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![DuneDocker.app](https://img.shields.io/badge/Website-DuneDocker.app-f47fff)](https://dunedocker.app/)
 
 </div>
 
