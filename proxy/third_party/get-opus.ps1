@@ -38,8 +38,11 @@ $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\c
 if (-not (Test-Path $cmake)) { $cmake = 'cmake' }
 
 $build = Join-Path $src 'build'
+# Opus's hardening checks embed __FILE__; /d1trimfile strips the local build path (which
+# contains the builder's user name) so the shipped DLL only shows paths like celt\bands.c.
+$trim = "/d1trimfile:$src\"
 & $cmake -S $src -B $build -A x64 `
-    -DOPUS_STATIC_RUNTIME=ON `
+    -DOPUS_STATIC_RUNTIME=ON "-DCMAKE_C_FLAGS=$trim" `
     -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF `
     -DCMAKE_INSTALL_PREFIX="$out"
 if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
@@ -49,4 +52,9 @@ $lib = Join-Path $out 'lib\opus.lib'
 if (-not (Test-Path $lib)) { throw 'opus.lib was not produced' }
 # The proxy links the static CRT (/MT); a /MD library would pull in MSVCRT.
 if (Select-String -Path $lib -Pattern 'DEFAULTLIB:"MSVCRT"' -SimpleMatch -Quiet) { throw 'opus.lib was built with /MD, not /MT' }
+# __FILE__ strings point into the source folders (the lib's own object index under build\ never
+# reaches the DLL).
+foreach ($dir in 'celt', 'silk', 'src') {
+    if (Select-String -Path $lib -Pattern "$src\$dir\" -SimpleMatch -Quiet) { throw "opus.lib still embeds source paths under $src" }
+}
 Write-Host "Built $(Join-Path $out 'lib\opus.lib')"
