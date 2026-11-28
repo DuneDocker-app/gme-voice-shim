@@ -142,6 +142,13 @@ To dump what reaches Wwise, create `%USERPROFILE%\Desktop\TRAE_DBG_DUMP\WWISE_RE
 (empty) **before** launching. The game then writes `Dump_Receive_*.pcm` (48 kHz stereo 16-bit)
 on exit.
 
+## License
+
+This project is under the [MIT license](LICENSE). The built `gmesdk.dll` statically links
+[libopus](https://opus-codec.org/) 1.5.2 (BSD 3-Clause); its full license is in
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Ship that file alongside the DLL whenever you
+hand the DLL out.
+
 ## Credits
 
 - **Red-Blink**, maintainer of Dune Docker, for the original GME voice hand-off, which found that
