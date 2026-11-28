@@ -107,9 +107,12 @@ looping audio back:
   TCP connection to the battlegroup RabbitMQ (port 31982, or `relay_auto_port`), with relay port
   19790. `auto:<port>` changes the relay port; `relay=host:port` sets both. The proxy rechecks the
   connection every 10 s and reconnects when the game moves to another server. Before the handshake
-  it sends the relay's PING and logs `no voice relay answering at ...` if nothing replies.
+  it sends the relay's PING and logs `no voice relay answering at ...` if nothing replies. After the
+  first round it retries every 10 s from a new socket (new local port), so a router mapping left
+  over from a broken port forward can't keep the client stuck.
 - The game's `SetUserID`, `SetRoomID` and `SetAuthKey` (the Director's GME token, kept in memory
-  only and never logged), `SetSelfPosition` and the range/team calls go to the relay.
+  only and never logged), `SetSelfPosition` and the range/team calls go to the relay. An empty or
+  short token (the game sends one while quitting) is ignored instead of logging out.
 - The session starts with X25519 (BCrypt curve25519; the scalar must be clamped, and BCrypt returns
   the shared secret byte-reversed, which a startup self-test against RFC 7748 checks), then
   HKDF-SHA256 and AES-128-GCM. The token only travels inside that channel.

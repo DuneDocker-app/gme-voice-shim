@@ -445,7 +445,8 @@ DWORD WINAPI NetThread(void*) {
     ULONGLONG helloAt = 0, lastRecv = 0, lastState = 0, lastStats = GetTickCount64(), retryAfter = 0;
     ULONGLONG lastFind = 0, pingAt = 0, lastNoServerLog = 0;
     uint32_t authedGen = 0, sentStateGen = 0;
-    bool helloSent = false, probed = false, silentLogged = false;
+    bool helloSent = false, probed = false, silentLogged = false, keepProbe = false, reopenLogged = false,
+         freshSocket = false;
     int pings = 0;
     unsigned char pingNonce[8] = {0};
     for (;;) {
@@ -492,8 +493,13 @@ DWORD WINAPI NetThread(void*) {
                 Sleep(100);
                 continue;
             }
-            probed = silentLogged = helloSent = false;
-            pings = 0;
+            helloSent = false;
+            if (!keepProbe) {  // a reopen during probing keeps the counters (no repeat logging)
+                probed = silentLogged = false;
+                pings = 0;
+            }
+            keepProbe = false;
+            freshSocket = true;
             pingAt = 0;
         }
         if (g_sock == INVALID_SOCKET) {
@@ -508,6 +514,20 @@ DWORD WINAPI NetThread(void*) {
                 GmeProxy_Logf("# [relay] no voice relay answering at %s:%s (UDP); retrying every 10 s\r\n", target,
                               port);
             }
+            if (pings >= 4 && !freshSocket) {
+                // Retry from a new socket, so a new local port: a router can keep a stale mapping
+                // for this flow (e.g. from before a port forward was fixed) alive as long as we
+                // keep sending from the same port.
+                if (!reopenLogged) {
+                    reopenLogged = true;
+                    GmeProxy_Logf("# [relay] retrying from a new local port each time\r\n");
+                }
+                CloseSocket();
+                keepProbe = true;
+                retryAfter = 0;
+                pingAt = now;  // count this as the attempt; the reopened socket pings straight away
+                continue;
+            }
             unsigned char ping[13];
             memcpy(ping, kMagic, 4);
             ping[4] = tPing;
@@ -516,6 +536,7 @@ DWORD WINAPI NetThread(void*) {
             send(g_sock, (const char*)ping, sizeof ping, 0);
             pingAt = now;
             pings++;
+            freshSocket = false;
         }
         AcquireSRWLockShared(&g_lock);
         bool haveIdentity = g_user[0] && g_room[0] && g_token[0];
@@ -742,6 +763,17 @@ void Relay_SetToken(const char* tok) {
         char c = tok[n];
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) break;
         clean[n] = c;
+    }
+    // The game also calls SetAuthKey with an empty or cleared buffer (seen while quitting). A real
+    // token is at least two TEA blocks (32 hex digits); anything shorter keeps the current session
+    // instead of triggering a login the relay would reject.
+    if (n < 32) {
+        static bool s_logged;
+        if (!s_logged) {
+            s_logged = true;
+            GmeProxy_Logf("# [relay] ignored an empty or short voice token (%u hex digits)\r\n", (unsigned)n);
+        }
+        return;
     }
     SetIdentityPart(g_token, sizeof g_token, clean);
     SecureZeroMemory(clean, sizeof clean);

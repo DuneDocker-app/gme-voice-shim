@@ -374,6 +374,20 @@ static int RunMic(HMODULE m, const std::string& logDir) {
     return g_failures;
 }
 
+// relay= pointing at a port where nothing answers: the failure is logged once, and after the first
+// round the client retries from a new socket (new local port) so a stale router mapping can't stick.
+static int RunRelayProbe(HMODULE m, const std::string& logDir) {
+    auto setUser = Get<int (*)(const char*)>(m, "GMESDK_SetUserID");
+    if (!setUser) return g_failures;
+    setUser("10005");  // first call: runs the proxy's init, which starts the relay client
+    Sleep(25000);      // pings at 0, 1, 2 s, then 12 s (logs the failure), then 22 s from a new port
+    std::string log = ReadLogs(logDir);
+    CHECK(CountOf(log, "[relay] no voice relay answering at 127.0.0.1:9 (UDP)") == 1);
+    CHECK(CountOf(log, "[relay] retrying from a new local port each time") == 1);
+    CHECK(log.find("[relay] relay answering") == std::string::npos);
+    return g_failures;
+}
+
 // relay= with no mic capture: the send frames (in the game, the Wwise mix with game audio) must
 // never go to the relay.
 static int RunRelayNoMix(HMODULE m, const std::string& logDir) {
@@ -435,10 +449,17 @@ static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const 
 
     int stamp, cat, pair[2];
     char msg[1024];
-    bool bound = false, leftSeen = false;
+    bool bound = false, leftSeen = false, tokenCleared = false;
     int maxLevel = 0;
     ULONGLONG start = GetTickCount64();
     while (GetTickCount64() - start < 12000) {
+        if (!tokenCleared && GetTickCount64() - start > 4000) {
+            // The game also calls SetAuthKey with an empty buffer (seen while quitting): it must
+            // not log us out of the relay.
+            char empty[1024] = {0};
+            setAuth(empty, 1024);
+            tokenCleared = true;
+        }
         stamp = cat = pair[0] = pair[1] = 0;
         msg[0] = 0;
         poll(&stamp, &cat, pair, msg, 1024);
@@ -459,6 +480,11 @@ static int RunRelay(HMODULE m, const std::string& logDir, const char* me, const 
     CHECK(maxLevel > 0);
     CHECK(!leftSeen);
     CHECK(strcmp(other.speakerId, peer) == 0);
+    {
+        std::string earlyLog = ReadLogs(logDir);
+        CHECK(earlyLog.find("[relay] ignored an empty or short voice token (0 hex digits)") != std::string::npos);
+        CHECK(earlyLog.find("[relay] rejected") == std::string::npos);
+    }
     std::string log = ReadLogs(logDir);
     CHECK(log.find("[relay] self-test ok") != std::string::npos);
     CHECK(log.find(std::string("[relay] joined as voice ID ") + me) != std::string::npos);
@@ -701,7 +727,7 @@ static int RunReal(const std::string& logDir) {
 
 int main(int argc, char** argv) {
     if (argc != 3 && !(argc == 9 && !strcmp(argv[1], "relay"))) {
-        printf("usage: smoke.exe fake|real|tone|loopback|speaker|speakers|agc|replay|mic|relaynomix <dir>\n"
+        printf("usage: smoke.exe fake|real|tone|loopback|speaker|speakers|agc|replay|mic|relaynomix|relayprobe <dir>\n"
                "       smoke.exe relay <dir> <host:port> <me> <peer> <token> <myMic> <peerMic>\n");
         return 2;
     }
@@ -749,6 +775,10 @@ int main(int argc, char** argv) {
         GetEnvironmentVariableA("SMOKE_RELAY_CODEC", codec, sizeof codec);
         WritePrivateProfileStringA("overrides", "relay_codec", codec, ini.c_str());
     }
+    if (mode == "relayprobe") {
+        WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "relay", "127.0.0.1:9", ini.c_str());
+    }
     if (mode == "relaynomix") {
         // Without relay_test_mix and with no mic capture, nothing may be sent: in the game the
         // send frames are the Wwise mix. Nothing listens on port 9; the guard runs before any send.
@@ -779,6 +809,8 @@ int main(int argc, char** argv) {
         rc = RunRelay(m, logDir, argv[4], argv[5], argv[6], atoi(argv[7]), atoi(argv[8]));
     } else if (mode == "relaynomix") {
         rc = RunRelayNoMix(m, logDir);
+    } else if (mode == "relayprobe") {
+        rc = RunRelayProbe(m, logDir);
     } else {
         // Run the proxy's lazy init (load + resolve) without forwarding any call.
         auto init = Get<void (*)()>(m, "GmeProxy_SelfTest");
