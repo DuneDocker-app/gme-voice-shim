@@ -76,7 +76,9 @@ cap, the Opus bitrate, whether voice is on (`voice is turned off on this server`
 minimum client version (`this server needs voice shim version N or newer; update your kit`). The
 client can't check the token's signature, so hints only steer this client; the relay enforces range
 itself. Each new token is logged as `voice token: port ..., valid N h` (the hints only, never the
-token). When the relay refuses a token (bad, mismatched or expired: `voice token expired; change
+token). Once a minute while connected, the log shows frames sent, received and concealed, frames
+lost (with %) and late, how often the jitter buffer ran dry, and the round trip to the relay
+(min/avg/max, from a PING every 15 s). When the relay refuses a token (bad, mismatched or expired: `voice token expired; change
 map or relog`), the client waits for the game to hand it a new one instead of retrying.
 
 ### Audio

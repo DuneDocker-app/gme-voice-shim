@@ -263,6 +263,9 @@ uint64_t g_session, g_sendSeq;
 Gcm g_c2s, g_s2c;
 uint32_t g_frameSeq;
 LONG g_framesSent, g_framesRecv, g_framesConcealed;
+// Network quality, per minute: frames missing from a speaker's sequence, frames that arrived
+// late or twice, and times a playing speaker's jitter buffer ran dry.
+LONG g_framesLost, g_framesLate, g_underruns;
 int g_codec = 1;  // what we send: 0 = 16 kHz PCM (debug), 1 = Opus
 int g_autoRmqPort = 31982;  // relay=auto: the battlegroup RabbitMQ port the game connects to
 char g_pin[40];             // relay_pin= (a fingerprint); empty = trust on first use
@@ -396,9 +399,12 @@ void HandleInner(const unsigned char* m, int n) {
         Speaker* s = FindSpeaker(id, true);
         if (s->haveSeq && seq <= s->lastSeq && s->lastSeq - seq < 1000) {  // late or duplicate
             ReleaseSRWLockExclusive(&g_lock);
+            InterlockedIncrement(&g_framesLate);
             break;
         }
         uint32_t gap = s->haveSeq ? seq - s->lastSeq - 1 : 0;
+        // A jump of 1000+ frames (20 s) is the speaker reconnecting with a new sequence, not loss.
+        if (gap > 0 && gap < 1000) InterlockedExchangeAdd(&g_framesLost, (LONG)gap);
         s->haveSeq = true;
         s->lastSeq = seq;
         if (codec == 1) {
@@ -547,6 +553,20 @@ DWORD WINAPI NetThread(void*) {
          freshSocket = false;
     int pings = 0;
     unsigned char pingNonce[8] = {0};
+    // Stats period: 60 s; GMEPROXY_STATS_SECONDS (5-3600) shortens it for tests.
+    ULONGLONG statsMs = 60000;
+    {
+        char v[16] = "";
+        DWORD got = GetEnvironmentVariableA("GMEPROXY_STATS_SECONDS", v, sizeof v);
+        int sec = got && got < sizeof v ? atoi(v) : 0;
+        if (sec >= 5 && sec <= 3600) statsMs = (ULONGLONG)sec * 1000;
+    }
+    ULONGLONG rttPingAt = 0;
+    LARGE_INTEGER rttSentQpc = {}, qpcFreq = {};  // GetTickCount64 is too coarse (~16 ms) for this
+    QueryPerformanceFrequency(&qpcFreq);
+    unsigned char rttNonce[8] = {0};
+    bool rttWaiting = false;
+    unsigned rttMin = 0, rttMax = 0, rttSum = 0, rttCount = 0;
     for (;;) {
         ULONGLONG now = GetTickCount64();
         // Hints from the latest voice token. An explicit relay=host:port in gmeshim.ini wins;
@@ -751,7 +771,16 @@ DWORD WINAPI NetThread(void*) {
         unsigned char buf[2048];
         int n = recv(g_sock, (char*)buf, sizeof buf, 0);
         if (n > 0 && memcmp(buf, kMagic, 4) == 0) {
-            if (buf[4] == tPong && n == 13 && !probed) {
+            if (buf[4] == tPong && n == 13 && probed && rttWaiting && memcmp(buf + 5, rttNonce, 8) == 0) {
+                rttWaiting = false;
+                LARGE_INTEGER t;
+                QueryPerformanceCounter(&t);
+                unsigned ms = (unsigned)((t.QuadPart - rttSentQpc.QuadPart) * 1000 / qpcFreq.QuadPart);
+                if (!rttCount || ms < rttMin) rttMin = ms;
+                if (ms > rttMax) rttMax = ms;
+                rttSum += ms;
+                rttCount++;
+            } else if (buf[4] == tPong && n == 13 && !probed) {
                 if (memcmp(buf + 5, pingNonce, 8) == 0) {
                     probed = true;
                     GmeProxy_Logf("# [relay] relay answering at %s:%s\r\n", target, port);
@@ -824,11 +853,30 @@ DWORD WINAPI NetThread(void*) {
             g_peersVersion++;
             ReleaseSRWLockExclusive(&g_lock);
         }
-        if (now - lastStats >= 60000) {
+        // Round trip: a PING every 15 s while logged in (the relay answers it like any PING).
+        if (authed && now - rttPingAt >= 15000) {
+            unsigned char ping[13];
+            memcpy(ping, kMagic, 4);
+            ping[4] = tPing;
+            for (int i = 0; i < 8; i++) rttNonce[i] = (unsigned char)(now >> (i * 5)) ^ (unsigned char)(0xA5 + i * 29);
+            memcpy(ping + 5, rttNonce, 8);
+            QueryPerformanceCounter(&rttSentQpc);
+            send(g_sock, (const char*)ping, sizeof ping, 0);
+            rttPingAt = now;
+            rttWaiting = true;
+        }
+        if (now - lastStats >= statsMs) {
             lastStats = now;
-            GmeProxy_Logf("# [relay] last minute: sent %ld frames, received %ld frames, concealed %ld\r\n",
-                          InterlockedExchange(&g_framesSent, 0), InterlockedExchange(&g_framesRecv, 0),
-                          InterlockedExchange(&g_framesConcealed, 0));
+            LONG sent = InterlockedExchange(&g_framesSent, 0), recv = InterlockedExchange(&g_framesRecv, 0);
+            LONG concealed = InterlockedExchange(&g_framesConcealed, 0), lost = InterlockedExchange(&g_framesLost, 0);
+            LONG late = InterlockedExchange(&g_framesLate, 0), dry = InterlockedExchange(&g_underruns, 0);
+            char rtt[64] = "no round trip measured";
+            if (rttCount) sprintf_s(rtt, "round trip %u/%u/%u ms (min/avg/max)", rttMin, rttSum / rttCount, rttMax);
+            GmeProxy_Logf("# [relay] last %u s: sent %ld frames, received %ld frames, concealed %ld, lost %ld "
+                          "(%.1f%%), late %ld, buffer ran dry %ld time(s), %s\r\n",
+                          (unsigned)(statsMs / 1000), sent, recv, concealed, lost,
+                          recv + lost ? 100.0 * lost / (recv + lost) : 0.0, late, dry, rtt);
+            rttMin = rttMax = rttSum = rttCount = 0;
         }
     }
 }
@@ -1143,6 +1191,7 @@ int Relay_PopFrame(const char* id, short* out, int bytes, int channels) {
             s->count--;
             have = true;
         } else {
+            if (s->playing) InterlockedIncrement(&g_underruns);
             s->playing = false;  // ran dry: buffer up again before playing
         }
     }

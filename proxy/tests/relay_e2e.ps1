@@ -33,6 +33,7 @@ param(
 $negative = $PinMismatch -or $VoiceOff -or $TooOld -or $Expired
 $env:SMOKE_RELAY_CODEC = "$Codec"
 $env:SMOKE_RMQ_PORT = ''
+$env:GMEPROXY_STATS_SECONDS = '5'  # so the network stats line shows up within the run
 $rmqListener = $null
 if ($Auto) {
     $rmqListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -121,6 +122,9 @@ try {
             if ($proxyLog -match "voice token: port $Port, [^\r\n]*valid 24 h") {
                 Write-Host "token line: $($Matches[0])"
             } else { $failed++; Write-Host 'no voice token line logged' }
+            if ($proxyLog -match 'last 5 s: [^\r\n]*lost \d+ \([\d.]+%\), late \d+, buffer ran dry \d+ time\(s\), round trip \d+/\d+/\d+ ms') {
+                Write-Host "stats line: $($Matches[0])"
+            } else { $failed++; Write-Host 'no network stats line with a round trip' }
             if ($procs[$i].ExitCode -ne 0) { $failed++ }
         }
     }
