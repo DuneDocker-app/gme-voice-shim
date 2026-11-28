@@ -64,6 +64,12 @@ Without `relay_pin`, the first identity seen for an address is remembered in
 `%LOCALAPPDATA%\GmeProxy\relay-pins.ini`; a different one later is refused with
 `relay identity changed for <address>`.
 
+> [!NOTE]
+> **Playing on several servers:** keep `relay=auto` and leave `relay_pin` unset. The client then
+> follows whichever server you join and remembers each relay separately. `relay_pin` is a single
+> value for every server, so any other server's relay is refused; and `relay=HOST:PORT` always
+> uses that one relay, which rejects you on other servers.
+
 ### Audio
 
 | Setting | Default | Meaning |
