@@ -90,6 +90,17 @@ map or relog`), the client waits for the game to hand it a new one instead of re
 | `agc` / `agc_target_rms` / `agc_max_gain` | `1` / `4000` / `16` | Mic automatic gain control |
 | `mic_capture` | `1` | Capture the mic directly; `0` sends nothing |
 
+### Log level
+
+| `log_level` | Keeps (each adds to the one before) |
+|---|---|
+| `warn` | Problems: no relay, refused, reconnecting, microphone failed. The first line is always kept |
+| `info` (default) | Connection, push-to-talk, microphone, and the statistics once a minute |
+| `debug` | Plugin messages, audio levels once a second, call counts |
+| `trace` | Every `GMESDK_*` call, with arguments and short memory dumps. Tens of MB a session: research only |
+
+A missing or unknown value is `info`. `GMEPROXY_LOG_LEVEL` overrides the file.
+
 ### Testing without a relay
 
 | Setting | Meaning |
@@ -121,6 +132,7 @@ The output is `proxy\out\bin\gmesdk.dll`.
 |---|---|
 | `smoke.exe fake <dir>` | Forwarding against `tests\fake_real.cpp`: stack and variadic args, float returns, delegate wrapping, out-params, logging and redaction |
 | `smoke.exe tone\|loopback\|speaker\|speakers\|agc\|replay\|mic <dir>` | Each override against the fake DLL |
+| `smoke.exe logdefault\|logunknown\|logwarn\|loginfo\|logdebug\|logtrace <dir>` | Each log level keeps its own lines, and calls are forwarded and hooked the same at all of them |
 | `smoke.exe relaynomix <dir>` | Nothing is sent without mic capture |
 | `smoke.exe real <dir>` | The game's DLL loads behind the proxy and all 105 exports resolve |
 | `hints_test.exe` | Token-hint parsing against tokens made by the server's token library |
@@ -165,8 +177,8 @@ python -I tools\peinfo.py exports <game gmesdk.dll> > proxy\exports\<version>.tx
 
 ## Logging and research tools
 
-Every `GMESDK_*` call is logged to `%LOCALAPPDATA%\GmeProxy\gmeproxy-<time>-<pid>.log`
-(or `GMEPROXY_LOGDIR`). The prototypes aren't known, so each export is a generated assembly stub
+The log is `%LOCALAPPDATA%\GmeProxy\gmeproxy-<time>-<pid>.log` (or in `GMEPROXY_LOGDIR`). At
+[`log_level=trace`](#log-level) it holds every `GMESDK_*` call. The prototypes aren't known, so each export is a generated assembly stub
 that records the raw x64 argument registers, four stack slots and the return value.
 
 - Values print as integers, `str"..."`, `code(module+off)`, `obj(vtbl=module+off)` or `ptr[hex]`.

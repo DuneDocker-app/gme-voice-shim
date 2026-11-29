@@ -2,6 +2,16 @@
 
 Version numbers are explained in the [README](README.md#versions).
 
+## 0.3.1
+
+Compatibility version 3 and wire protocol 2, as in 0.3.0.
+
+- Log levels: `log_level=warn|info|debug|trace` in `gmeshim.ini`, `info` by default. The game's calls
+  are logged only at `trace`, so a normal session's log is a few KB instead of tens of MB, and the
+  shim no longer describes each call's arguments.
+- At `info`, the log no longer holds the microphone's device ID or short memory dumps. The room name
+  is only at `trace` or in plugin messages at `debug`.
+
 ## 0.3.0
 
 First tagged release. Compatibility version 3, wire protocol 2, game `gmesdk.dll`

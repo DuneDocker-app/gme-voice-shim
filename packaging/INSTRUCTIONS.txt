@@ -82,8 +82,10 @@ Explorer address bar) for lines starting with "# [relay]":
                                 server owner, then delete that address's line
                                 in relay-pins.ini
 
-Login keys are blanked out of the log, but it does hold server addresses, your
-voice ID and the voice room, so look through it before you share it.
+Login keys are blanked out of the log, but it does hold server addresses and your
+voice ID, so look through it before you share it. Only problems and connection
+steps are logged (log_level=info); for a problem report you may be asked to add
+log_level=debug under [overrides] in gmeshim.ini.
 
 Updates and problem reports: https://github.com/DuneDocker-app/gme-voice-shim
 
