@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="docs/banner.png" alt="GME Voice Shim, DuneDocker.app" width="800">
-
-# GME Voice Shim
+<img src="docs/gme-voice-shim-banner.png" alt="GME Voice Shim, DuneDocker.app" width="800">
 
 **In-game proximity voice for self-hosted Dune: Awakening servers**
 
