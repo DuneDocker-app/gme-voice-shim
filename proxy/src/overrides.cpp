@@ -149,7 +149,7 @@ void Ov_Init(const wchar_t* dllDir) {
     wchar_t ini[MAX_PATH];
     if (swprintf_s(ini, L"%s\\gmeshim.ini", dllDir) < 0) return;
     if (GetFileAttributesW(ini) == INVALID_FILE_ATTRIBUTES) {
-        GmeProxy_Logf("# [override] no gmeshim.ini: overrides off\r\n");
+        GmeProxy_Logf(kLogInfo, "# [override] no gmeshim.ini: overrides off\r\n");
         return;
     }
     g_cfg.fakeJoin = GetPrivateProfileIntW(L"overrides", L"fake_join", 0, ini) != 0;
@@ -191,7 +191,7 @@ void Ov_Init(const wchar_t* dllDir) {
     GetPrivateProfileStringW(L"overrides", L"relay", L"", w, 96, ini);
     _snprintf_s(g_cfg.relay, sizeof g_cfg.relay, _TRUNCATE, "%ls", w);
     g_relayOn = g_cfg.relay[0] && g_cfg.fakeJoin;
-    if (g_cfg.relay[0] && !g_cfg.fakeJoin) GmeProxy_Logf("# [override] relay= needs fake_join=1: relay off\r\n");
+    if (g_cfg.relay[0] && !g_cfg.fakeJoin) GmeProxy_Logf(kLogWarn, "# [override] relay= needs fake_join=1: relay off\r\n");
     g_any = g_cfg.fakeJoin || g_cfg.tone || g_cfg.loopback || g_cfg.speakerTone ||
             g_cfg.speakerCount > 0 || g_relayOn;
 
@@ -215,24 +215,24 @@ void Ov_Init(const wchar_t* dllDir) {
         if (!strcmp(n, "GMESDK_SetRangeAudioTeamID")) g_idxSetTeamID = i;
     }
     if (g_relayOn) {
-        GmeProxy_Logf("# [override] relay=%s\r\n", g_cfg.relay);
+        GmeProxy_Logf(kLogInfo, "# [override] relay=%s\r\n", g_cfg.relay);
         wchar_t pinW[40];
         char pin[40];
         GetPrivateProfileStringW(L"overrides", L"relay_pin", L"", pinW, 40, ini);
         _snprintf_s(pin, sizeof pin, _TRUNCATE, "%ls", pinW);
-        if (pin[0]) GmeProxy_Logf("# [override] relay_pin=%s\r\n", pin);
+        if (pin[0]) GmeProxy_Logf(kLogInfo, "# [override] relay_pin=%s\r\n", pin);
         Relay_SetPin(pin);
         Relay_Start(g_cfg.relay, (int)GetPrivateProfileIntW(L"overrides", L"relay_codec", 1, ini),
                     (int)GetPrivateProfileIntW(L"overrides", L"relay_auto_port", 31982, ini));
         g_relayOn = Relay_Enabled();  // off if the crypto self-test failed
     }
     if (g_cfg.speakerCount > 0)
-        GmeProxy_Logf("# [override] fake_speakers %s..%s (%d ids) every %d ms, code=%d talk=%d recv_gate=%d "
+        GmeProxy_Logf(kLogInfo, "# [override] fake_speakers %s..%s (%d ids) every %d ms, code=%d talk=%d recv_gate=%d "
                       "loopback_gain_pct=%d agc=%d target=%d max_gain=%d\r\n",
                       g_cfg.speakers[0], g_cfg.speakers[g_cfg.speakerCount - 1], g_cfg.speakerCount,
                       g_cfg.speakerIntervalMs, g_cfg.speakerCode, g_cfg.speakerTalk, g_cfg.recvGate,
                       g_cfg.loopbackGainPct, g_cfg.agc, g_cfg.agcTargetRms, g_cfg.agcMaxGain);
-    GmeProxy_Logf("# [override] fake_join=%d tone=%d loopback=%d speaker_tone=%d fake_openid=%s "
+    GmeProxy_Logf(kLogInfo, "# [override] fake_join=%d tone=%d loopback=%d speaker_tone=%d fake_openid=%s "
                   "entered_code=%d room_state=%d send_vtbl=%s recv_vtbl=%s level_gate_db=%d\r\n",
                   g_cfg.fakeJoin, g_cfg.tone, g_cfg.loopback, g_cfg.speakerTone, g_cfg.fakeOpenId,
                   g_cfg.enteredCode, g_cfg.roomState, g_cfg.sendVtbl[0] ? g_cfg.sendVtbl : "auto",
@@ -260,7 +260,7 @@ void Ov_DelegateWrapped(int k, void** vt, const char* vtblDesc) {
         if (g_recvWrap < 0) g_recvWrap = k;  // the first one (object 1001) for slot4/speaker_tone
         g_isRecv[k] = true;
     }
-    GmeProxy_Logf("# [override] Delegate%d (%s) role=%s\r\n", k, vtblDesc, role ? role : "none");
+    GmeProxy_Logf(kLogDebug, "# [override] Delegate%d (%s) role=%s\r\n", k, vtblDesc, role ? role : "none");
 }
 
 static void CopyArgString(uint64_t p, char* out, size_t n) {
@@ -348,7 +348,7 @@ static void RecordBinding(uint64_t goid, uint64_t openIdP) {
     }
     int count = g_bindCount;
     ReleaseSRWLockExclusive(&g_bindLock);
-    GmeProxy_Logf("# [override] speaker %s goid=%llu openid=%s (%d bound)\r\n", id[0] ? "bound" : "unbound",
+    GmeProxy_Logf(kLogDebug, "# [override] speaker %s goid=%llu openid=%s (%d bound)\r\n", id[0] ? "bound" : "unbound",
                   (unsigned long long)goid, id[0] ? id : "-", count);
 }
 
@@ -451,7 +451,7 @@ static void FeedBoundSpeaker(GmeCall* c, int wrap) {
         (OnReceivingFn)g_gmeproxy_real[GMEPROXY_COUNT + wrap * GMEPROXY_DELEGATE_SLOTS + 3];
     int r = onReceiving((void*)self, id, pcm, bytes, rate);
     if (logNow)
-        GmeProxy_Logf("# [override] speaker slot3 Delegate%d goid=%llu openid=%s ret=%d %s rms=%d bytes=%d\r\n",
+        GmeProxy_Logf(kLogDebug, "# [override] speaker slot3 Delegate%d goid=%llu openid=%s ret=%d %s rms=%d bytes=%d\r\n",
                       wrap, (unsigned long long)goid, id, r,
                       g_relayOn ? "relay" : g_cfg.loopback ? "loopback" : "tone", Rms(pcm, bytes / 2), bytes);
 }
@@ -479,7 +479,7 @@ void Ov_Before(GmeCall* c) {
             LONG refs = (c->gpr[0] & 0xffffffff) ? InterlockedIncrement(&g_sendRefs)
                                                  : InterlockedDecrement(&g_sendRefs);
             if (refs < 0) InterlockedExchange(&g_sendRefs, refs = 0);
-            GmeProxy_Logf("# [override] push-to-talk %s (send refs %ld)\r\n", refs > 0 ? "on" : "off", refs);
+            GmeProxy_Logf(kLogInfo, "# [override] push-to-talk %s (send refs %ld)\r\n", refs > 0 ? "on" : "off", refs);
         }
         if (!g_cfg.fakeJoin) return;
         if (i == g_idxSelectMic && g_cfg.micCapture) {
@@ -555,7 +555,7 @@ void Ov_Before(GmeCall* c) {
         ULONGLONG now = GetTickCount64();
         if (now - g_lastSpeakerMs >= 1000) {
             g_lastSpeakerMs = now;
-            GmeProxy_Logf("# [override] speaker slot3 openid=%s ret=%d %s rms=%d bytes=%d rate=%d\r\n",
+            GmeProxy_Logf(kLogDebug, "# [override] speaker slot3 openid=%s ret=%d %s rms=%d bytes=%d rate=%d\r\n",
                           g_cfg.fakeOpenId, r, g_cfg.loopback ? "loopback" : "tone", Rms(s, samples),
                           bytes, rate);
         }
@@ -565,7 +565,7 @@ void Ov_Before(GmeCall* c) {
     ULONGLONG now = GetTickCount64();
     if (now - g_lastRecvRmsMs >= 1000) {
         g_lastRecvRmsMs = now;
-        GmeProxy_Logf("# [override] recv slot4 injected %s rms=%d bytes=%d ch=%d\r\n",
+        GmeProxy_Logf(kLogDebug, "# [override] recv slot4 injected %s rms=%d bytes=%d ch=%d\r\n",
                       g_cfg.loopback ? "loopback" : "tone", Rms(s, samples), bytes, channels);
     }
 }
@@ -696,13 +696,13 @@ static void RewriteMessage(GmeCall* c) {
     ReleaseSRWLockExclusive(&g_joinLock);
     // Logged at most once per id per minute: the poll runs every frame.
     if (announce[0] && LogOncePerMinute(announce, kCatSpeaker))
-        GmeProxy_Logf("# [override] GetMessage announced speaker %s (category %d, code %d)\r\n", announce,
+        GmeProxy_Logf(kLogDebug, "# [override] GetMessage announced speaker %s (category %d, code %d)\r\n", announce,
                       kCatSpeaker, g_cfg.speakerCode);
     if (talked[0] && LogOncePerMinute(talked, kCatTalk))
-        GmeProxy_Logf("# [override] GetMessage talk %s (category %d, code %d)\r\n", talked, kCatTalk,
+        GmeProxy_Logf(kLogDebug, "# [override] GetMessage talk %s (category %d, code %d)\r\n", talked, kCatTalk,
                       g_cfg.speakerCode);
     if (note[0] || injected)
-        GmeProxy_Logf("# [override] GetMessage %s%s%s\r\n", note, note[0] && injected ? ", " : "",
+        GmeProxy_Logf(kLogDebug, "# [override] GetMessage %s%s%s\r\n", note, note[0] && injected ? ", " : "",
                       injected ? injected : "");
 }
 
@@ -744,7 +744,7 @@ void Ov_After(GmeCall* c) {
             for (size_t b = 0; b < sizeof g_injected; b++) nonzero |= g_injected[b] != 0;
             if (nonzero) {
                 g_reportedDirection = true;
-                GmeProxy_Logf("# [override] recv slot4: injected buffer %s after the call\r\n",
+                GmeProxy_Logf(kLogDebug, "# [override] recv slot4: injected buffer %s after the call\r\n",
                               kept ? "kept" : "OVERWRITTEN (callee writes this buffer)");
             }
         }
@@ -801,7 +801,7 @@ void Ov_After(GmeCall* c) {
                 static bool s_warned;
                 if (!s_warned) {
                     s_warned = true;
-                    GmeProxy_Logf("# [relay] not sending: the mic capture isn't running (state %d)\r\n",
+                    GmeProxy_Logf(kLogWarn, "# [relay] not sending: the mic capture isn't running (state %d)\r\n",
                                   (int)Mic_GetState());
                 }
             } else {
@@ -839,7 +839,7 @@ void Ov_After(GmeCall* c) {
         ULONGLONG now = GetTickCount64();
         if (now - g_lastSendRmsMs >= 1000) {
             g_lastSendRmsMs = now;
-            GmeProxy_Logf("# [override] send slot6 rms before=%d after=%d bytes=%d\r\n",
+            GmeProxy_Logf(kLogDebug, "# [override] send slot6 rms before=%d after=%d bytes=%d\r\n",
                           t_sendRmsBefore, Rms((const short*)buf, bytes / 2), bytes);
         }
     }

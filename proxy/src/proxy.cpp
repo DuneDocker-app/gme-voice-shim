@@ -7,6 +7,9 @@
 // pointers, or a short hex dump. Pointer contents are never read for the exports in
 // kGmeRedact, which carry the voice auth token or key.
 //
+// The calls are logged only at log_level=trace; below it they are forwarded and hooked just the
+// same, without describing their arguments.
+//
 // Logging: the first kFirstCalls calls of each function, then only calls whose argument
 // registers, return value or out-params changed, plus one sample every kSampleEvery calls.
 // Delegate objects passed to RegisterAudioDelegate are replaced by a wrapper whose virtual
@@ -48,6 +51,7 @@ static ULONGLONG g_lastLogMs[GMEPROXY_TOTAL];
 static ULONGLONG g_startMs, g_lastSummaryMs;
 static int g_idxRegister = -1, g_idxUnregister = -1, g_idxWriteLog = -1;
 static bool g_wrapDelegates = true;
+static LogLevel g_level = kLogInfo;  // set once, before the first line
 
 // Delegate wrappers. A wrapper object is laid out like the original: a vtable pointer
 // first. Its vtable copies the original's RTTI slot (index -1) and points each slot at a
@@ -80,17 +84,10 @@ static void WriteRaw(const char* s, size_t n) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-static void Logf(const char* fmt, ...) {
-    char buf[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = _vsnprintf_s(buf, sizeof buf, _TRUNCATE, fmt, ap);
-    va_end(ap);
-    if (n < 0) n = (int)strlen(buf);
-    WriteRaw(buf, (size_t)n);
-}
+bool GmeProxy_LogOn(LogLevel level) { return level <= g_level; }
 
-void GmeProxy_Logf(const char* fmt, ...) {
+void GmeProxy_Logf(LogLevel level, const char* fmt, ...) {
+    if (!GmeProxy_LogOn(level)) return;
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -140,6 +137,19 @@ static void OpenLog() {
                         FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
+static const wchar_t* const kLevelNames[] = {L"warn", L"info", L"debug", L"trace"};
+
+// GMEPROXY_LOG_LEVEL, else log_level= in gmeshim.ini. Missing or unknown: info.
+static LogLevel ReadLevel(const wchar_t* ini) {
+    wchar_t v[16] = L"";
+    DWORD n = GetEnvironmentVariableW(L"GMEPROXY_LOG_LEVEL", v, 16);
+    if (n >= 16) v[0] = 0;
+    if (!v[0] && ini[0]) GetPrivateProfileStringW(L"overrides", L"log_level", L"", v, 16, ini);
+    for (int i = kLogWarn; i <= kLogTrace; i++)
+        if (!_wcsicmp(v, kLevelNames[i])) return (LogLevel)i;
+    return kLogInfo;
+}
+
 static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     g_startMs = g_lastSummaryMs = GetTickCount64();
     OpenLog();
@@ -149,20 +159,25 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
     wchar_t path[MAX_PATH];
     DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH);
     wchar_t* slash = n ? wcsrchr(path, L'\\') : NULL;
+    wchar_t ini[MAX_PATH] = L"";
     if (slash && (size_t)(slash - path) + 20 < MAX_PATH) {
+        if (swprintf_s(ini, L"%.*s\\gmeshim.ini", (int)(slash - path), path) < 0) ini[0] = 0;
         wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"gmesdk_real.dll");
         g_real = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     }
-    Logf("# gme-voice-shim " GMESHIM_VERSION " (" GMESHIM_COMMIT ") pid=%lu exports=%d real=%s err=%lu wrap_delegates=%d\r\n",
-         GetCurrentProcessId(), GMEPROXY_COUNT, g_real ? "loaded" : "MISSING",
-         g_real ? 0 : GetLastError(), g_wrapDelegates ? 1 : 0);
+    DWORD err = g_real ? 0 : GetLastError();
+    g_level = ReadLevel(ini);
+    // The first line is kept at every level: it names the release.
+    GmeProxy_Logf(kLogWarn, "# gme-voice-shim " GMESHIM_VERSION " (" GMESHIM_COMMIT ") pid=%lu exports=%d real=%s err=%lu wrap_delegates=%d log_level=%ls\r\n",
+         GetCurrentProcessId(), GMEPROXY_COUNT, g_real ? "loaded" : "MISSING", err, g_wrapDelegates ? 1 : 0,
+         kLevelNames[g_level]);
     int missing = 0;
     for (int i = 0; i < GMEPROXY_COUNT; i++) {
         void* p = g_real ? (void*)GetProcAddress(g_real, kGmeNames[i]) : NULL;
         if (!p) {
             p = (void*)&GmeProxy_Missing;
             missing++;
-            Logf("# missing in real dll: %s\r\n", kGmeNames[i]);
+            GmeProxy_Logf(kLogWarn, "# missing in real dll: %s\r\n", kGmeNames[i]);
         }
         g_gmeproxy_real[i] = p;
         if (!strcmp(kGmeNames[i], "GMESDK_RegisterAudioDelegate")) g_idxRegister = i;
@@ -170,7 +185,7 @@ static BOOL CALLBACK InitOnce(PINIT_ONCE, PVOID, PVOID*) {
         if (!strcmp(kGmeNames[i], "GMESDK_WriteLog")) g_idxWriteLog = i;
     }
     for (int i = GMEPROXY_COUNT; i < GMEPROXY_TOTAL; i++) g_gmeproxy_real[i] = (void*)&GmeProxy_Missing;
-    Logf("# resolved %d/%d\r\n", GMEPROXY_COUNT - missing, GMEPROXY_COUNT);
+    GmeProxy_Logf(kLogInfo, "# resolved %d/%d\r\n", GMEPROXY_COUNT - missing, GMEPROXY_COUNT);
     if (slash) {
         *slash = 0;  // path now holds the proxy's directory
         Ov_Init(path);
@@ -317,14 +332,14 @@ static void AppendXmm(char* line, size_t n, const char* name, const uint8_t* x) 
 }
 
 static void MaybeSummary(ULONGLONG now) {
-    if (now - g_lastSummaryMs < kSummaryMs) return;
+    if (!GmeProxy_LogOn(kLogDebug) || now - g_lastSummaryMs < kSummaryMs) return;
     AcquireSRWLockExclusive(&g_lock);
     bool due = now - g_lastSummaryMs >= kSummaryMs;
     if (due) g_lastSummaryMs = now;
     ReleaseSRWLockExclusive(&g_lock);
     if (!due) return;
     char line[256], nb[48];
-    Logf("# summary t=%llums\r\n", now - g_startMs);
+    GmeProxy_Logf(kLogDebug, "# summary t=%llums\r\n", now - g_startMs);
     for (int i = 0; i < GMEPROXY_TOTAL; i++) {
         LONG c = g_counts[i];
         if (!c) continue;
@@ -358,13 +373,15 @@ static void* WrapDelegate(void* obj, bool create) {
     if (found >= 0) result = &g_wraps[found];
     ReleaseSRWLockExclusive(&g_lock);
     if (found >= 0 && create) {
-        char targets[600] = "";
-        for (int s = 0; s < GMEPROXY_DELEGATE_SLOTS; s++) {
-            char m[MAX_PATH + 32] = "?";
-            ModuleOf((uint64_t)vt[s], m, sizeof m);
-            Append(targets, sizeof targets, " slot%d=%s", s, m);
+        if (GmeProxy_LogOn(kLogDebug)) {
+            char targets[600] = "";
+            for (int s = 0; s < GMEPROXY_DELEGATE_SLOTS; s++) {
+                char m[MAX_PATH + 32] = "?";
+                ModuleOf((uint64_t)vt[s], m, sizeof m);
+                Append(targets, sizeof targets, " slot%d=%s", s, m);
+            }
+            GmeProxy_Logf(kLogDebug, "# Delegate%d wraps object vtbl=%s:%s\r\n", found, g_wrapClass[found], targets);
         }
-        Logf("# Delegate%d wraps object vtbl=%s:%s\r\n", found, g_wrapClass[found], targets);
         Ov_DelegateWrapped(found, vt, g_wrapClass[found]);
     }
     return result;
@@ -377,7 +394,7 @@ extern "C" void GmeProxy_Before(GmeCall* c) {
     MaybeSummary(GetTickCount64());
     bool redact = i < GMEPROXY_COUNT && kGmeRedact[i];
 
-    Pending* p = t_depth < kDepth ? &t_pending[t_depth] : NULL;
+    Pending* p = GmeProxy_LogOn(kLogTrace) && t_depth < kDepth ? &t_pending[t_depth] : NULL;
     if (p) {
         t_depth++;
         p->seq = (uint64_t)InterlockedIncrement64(&g_seq);
@@ -495,7 +512,7 @@ static void PluginLog(GmeCall* c) {
 
 extern "C" void GmeProxy_After(GmeCall* c) {
     Ov_After(c);  // may rewrite out-params or the return value; the log shows the result
-    if ((int)c->idx == g_idxWriteLog) PluginLog(c);
+    if ((int)c->idx == g_idxWriteLog && GmeProxy_LogOn(kLogDebug)) PluginLog(c);
     if (!c->seq || t_depth <= 0) return;
     Pending* p = &t_pending[t_depth - 1];
     if (p->seq != c->seq) return;  // unbalanced (should not happen); drop silently

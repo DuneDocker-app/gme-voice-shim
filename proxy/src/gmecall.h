@@ -18,7 +18,11 @@ struct GmeCall {  // layout must match GmeProxy_CommonThunk in thunks.asm
 // (GMEPROXY_COUNT + wrap * GMEPROXY_DELEGATE_SLOTS + slot).
 extern "C" void* g_gmeproxy_real[];
 
-void GmeProxy_Logf(const char* fmt, ...);
+// What the log keeps: log_level= in gmeshim.ini, kLogInfo by default. Each level includes the ones before it.
+// kLogTrace logs the game's calls, with arguments and short memory dumps: research only.
+enum LogLevel { kLogWarn, kLogInfo, kLogDebug, kLogTrace };
+bool GmeProxy_LogOn(LogLevel level);
+void GmeProxy_Logf(LogLevel level, const char* fmt, ...);
 bool GmeProxy_Writable(uint64_t addr, size_t len);
 bool GmeProxy_ReadableRange(uint64_t addr, size_t len);
 

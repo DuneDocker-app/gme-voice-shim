@@ -339,7 +339,7 @@ void HandleInner(const unsigned char* m, int n) {
         g_authed = true;
         g_stateGen++;  // send our position right away
         ReleaseSRWLockExclusive(&g_lock);
-        GmeProxy_Logf("# [relay] joined as voice ID %s\r\n", g_user);
+        GmeProxy_Logf(kLogInfo, "# [relay] joined as voice ID %s\r\n", g_user);
         break;
     case mReject: {
         static const char* why[] = {"?", "bad token", "token is for another voice ID or room", "AppID differs",
@@ -347,7 +347,7 @@ void HandleInner(const unsigned char* m, int n) {
                                     "voice token expired; change map or relog"};
         int r = n > 1 ? m[1] : 0;
         bool hold = r == 1 || r == 2 || r == 3 || r == 7;
-        GmeProxy_Logf("# [relay] rejected (reason %d: %s)%s\r\n", r, why[r >= 0 && r < 8 ? r : 0],
+        GmeProxy_Logf(kLogWarn, "# [relay] rejected (reason %d: %s)%s\r\n", r, why[r >= 0 && r < 8 ? r : 0],
                       hold ? "; waiting for a new voice token" : "");
         AcquireSRWLockExclusive(&g_lock);
         g_sealed = g_authed = false;
@@ -380,7 +380,7 @@ void HandleInner(const unsigned char* m, int n) {
             g_peersVersion++;
         }
         ReleaseSRWLockExclusive(&g_lock);
-        if (changed) GmeProxy_Logf("# [relay] %d speaker(s) in range\r\n", got);
+        if (changed) GmeProxy_Logf(kLogDebug, "# [relay] %d speaker(s) in range\r\n", got);
         break;
     }
     case mAudioFwd: {
@@ -494,7 +494,7 @@ bool CheckRelayIdentity(const char* target, const char* port, const unsigned cha
     for (int i = 0; i < 32; i++) sprintf_s(hex + 2 * i, 3, "%02x", pub[i]);
     if (g_pin[0]) {
         if (!_stricmp(g_pin, fp)) return true;
-        GmeProxy_Logf("# [relay] relay identity %s doesn't match relay_pin=%s: not connecting\r\n", fp, g_pin);
+        GmeProxy_Logf(kLogWarn, "# [relay] relay identity %s doesn't match relay_pin=%s: not connecting\r\n", fp, g_pin);
         return false;
     }
     _snprintf_s(key, sizeof key, _TRUNCATE, "%s:%s", target, port);
@@ -502,14 +502,14 @@ bool CheckRelayIdentity(const char* target, const char* port, const unsigned cha
     GetPrivateProfileStringA("pins", key, "", stored, sizeof stored, file);
     if (!stored[0]) {
         WritePrivateProfileStringA("pins", key, hex, file);
-        GmeProxy_Logf("# [relay] first contact with %s: pinned relay identity %s\r\n", key, fp);
+        GmeProxy_Logf(kLogInfo, "# [relay] first contact with %s: pinned relay identity %s\r\n", key, fp);
         return true;
     }
     if (!_stricmp(stored, hex)) return true;
     unsigned char old[32];
     char oldFp[33] = "?";
     if (strlen(stored) == 64 && Hex(stored, old, 32)) Fingerprint(old, oldFp);
-    GmeProxy_Logf("# [relay] relay identity changed for %s: expected %s, got %s; not connecting. If the "
+    GmeProxy_Logf(kLogWarn, "# [relay] relay identity changed for %s: expected %s, got %s; not connecting. If the "
                   "server owner rotated it, delete that line in %s\r\n", key, oldFp, fp, file);
     return false;
 }
@@ -592,17 +592,17 @@ DWORD WINAPI NetThread(void*) {
                 if (th.bitrate) add("bitrate %d, ", th.bitrate);
                 if (th.enabled >= 0) add("voice %s, ", th.enabled ? "on" : "off");
                 if (th.minShim) add("min version %d, ", th.minShim);
-                GmeProxy_Logf("# [relay] voice token: %svalid %u h\r\n", line,
+                GmeProxy_Logf(kLogInfo, "# [relay] voice token: %svalid %u h\r\n", line,
                               (unsigned)((th.expiresAt - th.issuedAt) / 3600));
             } else {
-                GmeProxy_Logf("# [relay] voice token is unsigned (an older server): no server hints\r\n");
+                GmeProxy_Logf(kLogInfo, "# [relay] voice token is unsigned (an older server): no server hints\r\n");
             }
             bool off = th.enabled == 0, old = th.minShim > kShimVersion;
-            if (off && !voiceOff) GmeProxy_Logf("# [relay] voice is turned off on this server\r\n");
+            if (off && !voiceOff) GmeProxy_Logf(kLogWarn, "# [relay] voice is turned off on this server\r\n");
             if (old && !voiceOff)
-                GmeProxy_Logf("# [relay] this server needs voice shim version %d or newer; update your kit "
+                GmeProxy_Logf(kLogWarn, "# [relay] this server needs voice shim version %d or newer; update your kit "
                               "(this is version %d)\r\n", th.minShim, kShimVersion);
-            if (!off && !old && voiceOff) GmeProxy_Logf("# [relay] voice is on again\r\n");
+            if (!off && !old && voiceOff) GmeProxy_Logf(kLogInfo, "# [relay] voice is on again\r\n");
             voiceOff = off || old;
             if (voiceOff) CloseSocket();
             if (autoHost) {
@@ -617,7 +617,7 @@ DWORD WINAPI NetThread(void*) {
                     if (hintHost[0]) strncpy_s(target, hintHost, _TRUNCATE);
                     lastFind = 0;
                     retryAfter = 0;
-                    GmeProxy_Logf("# [relay] voice token: relay %s:%s\r\n", hintHost[0] ? hintHost : "(game server)",
+                    GmeProxy_Logf(kLogInfo, "# [relay] voice token: relay %s:%s\r\n", hintHost[0] ? hintHost : "(game server)",
                                   port);
                 }
             }
@@ -632,16 +632,16 @@ DWORD WINAPI NetThread(void*) {
             char found[64];
             if (FindGameServer(g_autoRmqPort, found, sizeof found)) {
                 if (strcmp(found, target) != 0) {
-                    if (target[0]) GmeProxy_Logf("# [relay] game server changed, reconnecting\r\n");
+                    if (target[0]) GmeProxy_Logf(kLogInfo, "# [relay] game server changed, reconnecting\r\n");
                     CloseSocket();
                     strncpy_s(target, found, _TRUNCATE);
                     retryAfter = 0;
-                    GmeProxy_Logf("# [relay] auto: game server %s (RabbitMQ port %d), relay port %s\r\n", target,
+                    GmeProxy_Logf(kLogInfo, "# [relay] auto: game server %s (RabbitMQ port %d), relay port %s\r\n", target,
                                   g_autoRmqPort, port);
                 }
             } else if (g_sock == INVALID_SOCKET && now - lastNoServerLog >= 60000) {
                 lastNoServerLog = now;
-                GmeProxy_Logf("# [relay] auto: no game server connection on port %d yet\r\n", g_autoRmqPort);
+                GmeProxy_Logf(kLogInfo, "# [relay] auto: no game server connection on port %d yet\r\n", g_autoRmqPort);
             }
         } else if (!autoHost && !target[0]) {
             strncpy_s(target, host, _TRUNCATE);
@@ -686,7 +686,7 @@ DWORD WINAPI NetThread(void*) {
         if (!probed && now - pingAt >= (pings < 3 ? 1000u : 10000u)) {
             if (pings == 3 && !silentLogged) {
                 silentLogged = true;
-                GmeProxy_Logf("# [relay] no voice relay answering at %s:%s (UDP); retrying every 10 s\r\n", target,
+                GmeProxy_Logf(kLogWarn, "# [relay] no voice relay answering at %s:%s (UDP); retrying every 10 s\r\n", target,
                               port);
             }
             if (pings >= 4 && !freshSocket) {
@@ -695,7 +695,7 @@ DWORD WINAPI NetThread(void*) {
                 // keep sending from the same port.
                 if (!reopenLogged) {
                     reopenLogged = true;
-                    GmeProxy_Logf("# [relay] retrying from a new local port each time\r\n");
+                    GmeProxy_Logf(kLogInfo, "# [relay] retrying from a new local port each time\r\n");
                 }
                 CloseSocket();
                 keepProbe = true;
@@ -784,7 +784,7 @@ DWORD WINAPI NetThread(void*) {
             } else if (buf[4] == tPong && n == 13 && !probed) {
                 if (memcmp(buf + 5, pingNonce, 8) == 0) {
                     probed = true;
-                    GmeProxy_Logf("# [relay] relay answering at %s:%s\r\n", target, port);
+                    GmeProxy_Logf(kLogInfo, "# [relay] relay answering at %s:%s\r\n", target, port);
                 }
             } else if (buf[4] == tRetry && n == kRetryLen && helloSent && !sealed && !haveCookie && myKey) {
                 memcpy(cookie, buf + 5, kCookieLen);
@@ -847,7 +847,7 @@ DWORD WINAPI NetThread(void*) {
         }
         // Nothing from the relay for 10 s: start over (relay restarted, or we timed out there).
         if (sealed && now - lastRecv > 10000) {
-            GmeProxy_Logf("# [relay] no reply for 10 s, reconnecting\r\n");
+            GmeProxy_Logf(kLogWarn, "# [relay] no reply for 10 s, reconnecting\r\n");
             AcquireSRWLockExclusive(&g_lock);
             g_sealed = g_authed = false;
             g_peerCount = 0;
@@ -873,7 +873,7 @@ DWORD WINAPI NetThread(void*) {
             LONG late = InterlockedExchange(&g_framesLate, 0), dry = InterlockedExchange(&g_underruns, 0);
             char rtt[64] = "no round trip measured";
             if (rttCount) sprintf_s(rtt, "round trip %u/%u/%u ms (min/avg/max)", rttMin, rttSum / rttCount, rttMax);
-            GmeProxy_Logf("# [relay] last %u s: sent %ld frames, received %ld frames, concealed %ld, lost %ld "
+            GmeProxy_Logf(kLogInfo, "# [relay] last %u s: sent %ld frames, received %ld frames, concealed %ld, lost %ld "
                           "(%.1f%%), late %ld, buffer ran dry %ld time(s), %s\r\n",
                           (unsigned)(statsMs / 1000), sent, recv, concealed, lost,
                           recv + lost ? 100.0 * lost / (recv + lost) : 0.0, late, dry, rtt);
@@ -905,7 +905,7 @@ bool Relay_SelfTest() {
     static const char* bPub = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
     static const char* want = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
     if (!OpenAlgs()) {
-        GmeProxy_Logf("# [relay] self-test: BCrypt curve25519/AES-GCM/HMAC unavailable\r\n");
+        GmeProxy_Logf(kLogWarn, "# [relay] self-test: BCrypt curve25519/AES-GCM/HMAC unavailable\r\n");
         return false;
     }
     unsigned char ap[32], apub[32], bp[32], w[32], got[32];
@@ -922,12 +922,12 @@ bool Relay_SelfTest() {
         if (mine) BCryptDestroyKey(mine);
         if (peer) BCryptDestroyKey(peer);
         if (ok) {
-            GmeProxy_Logf("# [relay] self-test ok (key bytes %s, secret %s)\r\n", g_revKeys ? "reversed" : "as is",
+            GmeProxy_Logf(kLogInfo, "# [relay] self-test ok (key bytes %s, secret %s)\r\n", g_revKeys ? "reversed" : "as is",
                           g_revSecret ? "reversed" : "as is");
             return true;
         }
     }
-    GmeProxy_Logf("# [relay] self-test FAILED: X25519 result doesn't match RFC 7748\r\n");
+    GmeProxy_Logf(kLogWarn, "# [relay] self-test FAILED: X25519 result doesn't match RFC 7748\r\n");
     return false;
 }
 
@@ -942,7 +942,7 @@ void Relay_Start(const char* hostPort, int codec, int autoRmqPort) {
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (!start) return;
-    GmeProxy_Logf("# [relay] voice shim version %d\r\n", kShimVersion);
+    GmeProxy_Logf(kLogInfo, "# [relay] voice shim version %d\r\n", kShimVersion);
     bool ok = Relay_SelfTest();
     if (ok && g_codec == 1) {
         // Voice, 48 kHz mono, 24 kbit/s, with in-band FEC so a single lost packet can be rebuilt.
@@ -955,7 +955,7 @@ void Relay_Start(const char* hostPort, int codec, int autoRmqPort) {
             opus_encoder_ctl(g_enc, OPUS_SET_PACKET_LOSS_PERC(5));
             opus_encoder_ctl(g_enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
         }
-        GmeProxy_Logf("# [relay] opus %s (%s, %d bit/s)\r\n", ok ? "ready" : "encoder failed", opus_get_version_string(),
+        GmeProxy_Logf(ok ? kLogInfo : kLogWarn, "# [relay] opus %s (%s, %d bit/s)\r\n", ok ? "ready" : "encoder failed", opus_get_version_string(),
                       kOpusBitrate);
     }
     if (!ok) {
@@ -1067,7 +1067,7 @@ void Relay_SetToken(const char* tok) {
         static bool s_logged;
         if (!s_logged) {
             s_logged = true;
-            GmeProxy_Logf("# [relay] ignored an empty or short voice token (%u hex digits)\r\n", (unsigned)n);
+            GmeProxy_Logf(kLogDebug, "# [relay] ignored an empty or short voice token (%u hex digits)\r\n", (unsigned)n);
         }
         return;
     }
@@ -1139,7 +1139,7 @@ void Relay_SendFrame(const short* pcm, int bytes, int channels) {
         if (want != s_bitrate) {
             s_bitrate = want;
             opus_encoder_ctl(g_enc, OPUS_SET_BITRATE(want));
-            GmeProxy_Logf("# [relay] opus bitrate %d bit/s (from the voice token)\r\n", want);
+            GmeProxy_Logf(kLogDebug, "# [relay] opus bitrate %d bit/s (from the voice token)\r\n", want);
         }
         m[5] = 1;
         payload = opus_encode(g_enc, mono, kFrame, m + 6, 1200);

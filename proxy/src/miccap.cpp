@@ -42,7 +42,7 @@ bool Mic_Pop(short* frame) {
 MicState Mic_GetState() { return (MicState)g_state; }
 
 static void Fail(const char* what, HRESULT hr) {
-    GmeProxy_Logf("# [mic] %s failed (hr=0x%08lx); falling back to the send delegate's frames\r\n", what,
+    GmeProxy_Logf(kLogWarn, "# [mic] %s failed (hr=0x%08lx); falling back to the send delegate's frames\r\n", what,
                   (unsigned long)hr);
     InterlockedExchange(&g_state, kMicFailed);
 }
@@ -63,8 +63,11 @@ static DWORD WINAPI CaptureThread(void*) {
     if (FAILED(hr)) { Fail("MMDeviceEnumerator", hr); goto done; }
     hr = g_deviceId[0] ? en->GetDevice(g_deviceId, &dev) : E_INVALIDARG;
     if (FAILED(hr)) {
-        GmeProxy_Logf("# [mic] device %ls not found (hr=0x%08lx); using the default communications mic\r\n",
-                      g_deviceId[0] ? g_deviceId : L"(none)", (unsigned long)hr);
+        // No device chosen yet is normal; a chosen one that is gone isn't.
+        GmeProxy_Logf(g_deviceId[0] ? kLogWarn : kLogInfo,
+                      "# [mic] %s not found (hr=0x%08lx); using the default communications mic\r\n",
+                      g_deviceId[0] ? "the chosen device was" : "a chosen device was", (unsigned long)hr);
+        GmeProxy_Logf(kLogDebug, "# [mic] device %ls\r\n", g_deviceId[0] ? g_deviceId : L"(none)");
         hr = en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dev);
         if (FAILED(hr)) { Fail("default capture endpoint", hr); goto done; }
     }
@@ -94,7 +97,8 @@ static DWORD WINAPI CaptureThread(void*) {
     {
         LPWSTR id = NULL;
         dev->GetId(&id);
-        GmeProxy_Logf("# [mic] capturing %ls at 48000 Hz mono\r\n", id ? id : L"?");
+        GmeProxy_Logf(kLogInfo, "# [mic] capturing at 48000 Hz mono\r\n");
+        GmeProxy_Logf(kLogDebug, "# [mic] capture device %ls\r\n", id ? id : L"?");
         if (id) CoTaskMemFree(id);
     }
     InterlockedExchange(&g_state, kMicRunning);

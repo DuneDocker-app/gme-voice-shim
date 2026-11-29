@@ -178,6 +178,58 @@ static int RunFake(HMODULE m, const std::string& logDir) {
     return g_failures;
 }
 
+// Each log level keeps its own lines and the ones below it, and every call is forwarded and hooked
+// the same at all of them. The relay is 127.0.0.1:9, where nothing answers.
+static int RunLevel(HMODULE m, const std::string& logDir, const std::string& mode) {
+    int level = mode == "logwarn" ? 0 : mode == "logdebug" ? 2 : mode == "logtrace" ? 3 : 1;  // else info
+    int pos[3] = {100000, -2000, 30};
+    float fwd[3] = {1.5f, 0, 0}, right[3] = {0, 2.5f, 0}, up[3] = {0, 0, 3.0f};
+    auto setPos = Get<int (*)(int*, float*, float*, float*)>(m, "GMESDK_SetSelfPosition");
+    if (setPos) CHECK(setPos(pos, fwd, right, up) == 100000 - 2000 + 30 + 7);
+    auto gain = Get<float (*)(float, double, float, int)>(m, "GMESDK_SetAudioCaptureDeviceGain");
+    if (gain) CHECK(fabsf(gain(2.0f, 1.25, 0.5f, 4) - 7.0f) < 1e-6f);
+    static const char kSecret[] = "TOPSECRET-TOKEN-1234";
+    auto auth = Get<int (*)(const char*, int)>(m, "GMESDK_SetAuthKey");
+    if (auth) CHECK(auth(kSecret, (int)sizeof kSecret - 1) == (int)sizeof kSecret - 1);
+    auto wlog = Get<int (*)(int, const char*, ...)>(m, "GMESDK_WriteLog");
+    if (wlog) {
+        CHECK(wlog(3, "%d-%s-%.1f-%lld", 7, "xy", 2.5, 123456789012LL) == 3000 + 21);
+        wlog(1, "GMEReceive", "x.cpp", 94, "TencentGMEReceiveAudio::Init", "Receive Init gameobjectid[1001]");
+    }
+    Delegate d;
+    auto reg = Get<int (*)(IFakeDelegate*)>(m, "GMESDK_RegisterAudioDelegate");
+    auto unreg = Get<int (*)(IFakeDelegate*)>(m, "GMESDK_UnregisterAudioDelegate");
+    auto fire = Get<int (*)()>(m, "GMESDK_PTT_GetPTTState");
+    if (reg && fire && unreg) {
+        CHECK(reg(&d) == 1);
+        CHECK(fire() == 1005 + 1033 + 1091);
+        CHECK(unreg(&d) == 1);
+    }
+    auto send = Get<int (*)(int)>(m, "GMESDK_RefEnableSendStream");
+    if (send) {
+        send(1);
+        send(0);
+    }
+    Sleep(500);  // the relay client's first lines
+    std::string log = ReadLogs(logDir);
+    auto has = [&](const char* s) { return log.find(s) != std::string::npos; };
+    static const char* const names[] = {"warn", "info", "debug", "trace"};
+    CHECK(log.rfind("# gme-voice-shim " GMESHIM_VERSION " (" GMESHIM_COMMIT ") pid=", 0) == 0);  // the first line, always
+    CHECK(has((std::string(" log_level=") + names[level] + "\r\n").c_str()));
+    CHECK(has("# missing in real dll: "));  // a warning
+    CHECK(has("# resolved ") == (level >= 1));
+    CHECK(has("# [relay] voice shim version ") == (level >= 1));
+    CHECK(has("# [override] push-to-talk on (send refs 1)") == (level >= 1));
+    CHECK(has("# [override] push-to-talk off (send refs 0)") == (level >= 1));
+    CHECK(has("# Delegate0 wraps object ") == (level >= 2));
+    CHECK(has("# [plugin] ") == (level >= 2));
+    CHECK(has("> GMESDK_SetSelfPosition #1 ") == (level >= 3));
+    CHECK(has("> Delegate0.slot") == (level >= 3));
+    CHECK(has(" tid=") == (level >= 3));
+    CHECK(log.find("TOPSECRET") == std::string::npos);
+    return g_failures;
+}
+
 // Phase 2a override objects, shaped like TencentGME's: the send object only implements
 // slot6, the receive object only slot4.
 class SendObj : public IFakeDelegate {
@@ -730,6 +782,7 @@ static int RunReal(const std::string& logDir) {
 int main(int argc, char** argv) {
     if (argc != 3 && !(argc == 9 && !strcmp(argv[1], "relay"))) {
         printf("usage: smoke.exe fake|real|tone|loopback|speaker|speakers|agc|replay|mic|relaynomix|relayprobe <dir>\n"
+               "       smoke.exe logdefault|logunknown|logwarn|loginfo|logdebug|logtrace <dir>\n"
                "       smoke.exe relay <dir> <host:port> <me> <peer> <token> <myMic> <peerMic>\n");
         return 2;
     }
@@ -738,6 +791,19 @@ int main(int argc, char** argv) {
     SetEnvironmentVariableA("GMEPROXY_LOGDIR", logDir.c_str());
     std::string ini = dir + "\\gmeshim.ini";
     DeleteFileA(ini.c_str());
+    // The other tests read the whole trace, unless SMOKE_LOG_LEVEL says otherwise (their log checks
+    // then fail, their behavior checks don't). The level tests leave the level to gmeshim.ini.
+    bool levelTest = mode.rfind("log", 0) == 0;
+    char smokeLevel[16] = "trace";
+    GetEnvironmentVariableA("SMOKE_LOG_LEVEL", smokeLevel, sizeof smokeLevel);
+    SetEnvironmentVariableA("GMEPROXY_LOG_LEVEL", levelTest ? NULL : smokeLevel);
+    if (levelTest) {
+        WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
+        WritePrivateProfileStringA("overrides", "relay", "127.0.0.1:9", ini.c_str());
+        WritePrivateProfileStringA("overrides", "mic_capture", "0", ini.c_str());
+        if (mode != "logdefault")
+            WritePrivateProfileStringA("overrides", "log_level", mode.c_str() + 3, ini.c_str());
+    }
     if (mode == "tone" || mode == "loopback" || mode == "speaker") {
         WritePrivateProfileStringA("overrides", "fake_join", "1", ini.c_str());
         WritePrivateProfileStringA("overrides", mode == "speaker" ? "speaker_tone" : mode.c_str(), "1",
@@ -797,6 +863,8 @@ int main(int argc, char** argv) {
     int rc;
     if (mode == "fake") {
         rc = RunFake(m, logDir);
+    } else if (levelTest) {
+        rc = RunLevel(m, logDir, mode);
     } else if (mode == "tone" || mode == "loopback" || mode == "speaker") {
         rc = RunOverride(m, logDir, mode);
     } else if (mode == "speakers") {
