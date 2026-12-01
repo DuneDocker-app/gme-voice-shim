@@ -4,14 +4,17 @@
 .DESCRIPTION
   Renames the game's gmesdk.dll to gmesdk_real.dll and puts the proxy in its place.
   Refuses to run while the game or BattlEye is running, or if the game's gmesdk.dll isn't
-  the build the proxy was generated for. Undo with restore-proxy.ps1 (or Steam's
+  a build the proxy was generated for. Undo with restore-proxy.ps1 (or Steam's
   "Verify integrity of game files").
   Launch the game with -nobattleye and join only a test server while the proxy is installed.
 #>
 param(
     [string]$GameDir = '',  # default: found from Steam's library list
     [string]$ProxyPath = (Join-Path $PSScriptRoot '..\proxy\out\bin\gmesdk.dll'),
-    [string]$ExpectedSha256 = '523D2EB6AADCEC767776482DE717F000835895B330F7654B85113E5110E717D4',
+    [string[]]$ExpectedSha256 = @(  # game gmesdk.dll builds the proxy works with
+        '523D2EB6AADCEC767776482DE717F000835895B330F7654B85113E5110E717D4',  # 1.5
+        'E139B263485EF25DBA0C90DFAD18290B7C15944E60EC2D0C5CE29466B7B3C278'   # 1.6.0
+    ),
     [string[]]$Overrides = @(),
     [string[]]$Speakers = @(),  # e.g. 10001-10020,13628: fake_speakers (needs fake_join)
     [switch]$Talk,           # speaker_talk: follow each 102 with a 103 (needs -Speakers)
@@ -60,8 +63,8 @@ if (Test-Path $ini) { throw 'gmeshim.ini already exists: run restore-proxy.ps1 f
 if (-not (Test-Path $ProxyPath)) { throw "Proxy not built: $ProxyPath (run proxy\build.cmd)" }
 
 $orig = (Get-FileHash $dll -Algorithm SHA256).Hash
-if ($orig -ne $ExpectedSha256) {
-    throw "The game's gmesdk.dll ($orig) isn't the build the proxy was generated for. The game was probably patched: regenerate the export list and rebuild, then pass -ExpectedSha256."
+if ($ExpectedSha256 -notcontains $orig) {
+    throw "The game's gmesdk.dll ($orig) isn't a build the proxy was generated for. The game was probably patched: regenerate the export list and rebuild, then pass -ExpectedSha256."
 }
 
 Rename-Item $dll 'gmesdk_real.dll'
