@@ -2,6 +2,12 @@
 
 Version numbers are explained in the [README](README.md#versions).
 
+## Unreleased
+
+- The installer also accepts the game's `gmesdk.dll` from game update 1.6.0 (SHA256
+  `E139B263485EF25DBA0C90DFAD18290B7C15944E60EC2D0C5CE29466B7B3C278`). It is the same GME
+  version with the same exports, so the 0.3.1 DLL works with it.
+
 ## 0.3.1
 
 Compatibility version 3 and wire protocol 2, as in 0.3.0.

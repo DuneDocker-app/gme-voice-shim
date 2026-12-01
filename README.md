@@ -165,11 +165,12 @@ under `[overrides]`, `LICENSE`, `THIRD-PARTY-NOTICES.md`, and
 | `@VERSION@` | The release in `VERSION` |
 | `@COMPAT@` | `kShimVersion` |
 | `@SHA256@` | SHA256 of the built `gmesdk.dll` |
-| `@GAME_SHA256@` | SHA256 of the supported game `gmesdk.dll` (`-ExpectedSha256` in `install-proxy.ps1`) |
+| `@GAME_SHA256@` | SHA256 of each supported game `gmesdk.dll`, joined with ` or ` (`-ExpectedSha256` in `install-proxy.ps1`) |
 
 ### After a game patch
 
-Regenerate the export list, rebuild, and pass the new hash to `install-proxy.ps1 -ExpectedSha256`:
+Generate the new file's export list. If it matches the one in `proxy\exports`, add the file's SHA256
+to `-ExpectedSha256` in `install-proxy.ps1`. Otherwise save the new list, rebuild, and replace the hashes:
 
 ```powershell
 python -I tools\peinfo.py exports <game gmesdk.dll> > proxy\exports\<version>.txt
